@@ -265,7 +265,12 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
         "live_from_start": True,
     }
     if section:
-        opts["download_sections"] = [section]
+        # yt-dlp's Python API expects a callable in "download_ranges",
+        # not the CLI-only "download_sections" option.
+        start_text, end_text = section[1:].split("-", 1)
+        opts["download_ranges"] = yt_dlp.utils.download_range_func(
+            None, [(float(start_text), float(end_text))]
+        )
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
