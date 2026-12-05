@@ -214,6 +214,18 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
     if not isinstance(info, dict):
         raise RuntimeError("Twitch не вернул информацию о трансляции.")
 
+    # Twitch does not always expose earlier HLS segments for an ongoing
+    # broadcast. In that case --live-from-start causes the exact error users
+    # saw. Only the full/current-live mode can be downloaded from the live edge.
+    is_live = bool(info.get("is_live")) or info.get("live_status") == "is_live"
+    if is_live and mode in ("first", "middle"):
+        raise RuntimeError(
+            "Эта трансляция ещё идёт. Twitch сейчас не предоставляет предыдущие часы "
+            "для скачивания с начала или из середины. Выбери «Весь стрим»: загрузка "
+            "начнётся с текущего момента и продолжится до завершения эфира. "
+            "Чтобы выбрать первый или средний час, дождись окончания эфира и появления VOD."
+        )
+
     duration = info.get("duration")
     try:
         duration = float(duration) if duration is not None else 0
@@ -260,9 +272,9 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
         "socket_timeout": 60,
         "max_filesize": MAX_TWITCH_DOWNLOAD_MB * 1024 * 1024,
         "restrictfilenames": True,
-        # Twitch may expose the ongoing broadcast as a VOD. This asks yt-dlp
-        # to start from the beginning when Twitch has retained that material.
-        "live_from_start": True,
+        # Do not request unavailable earlier live segments. For active streams,
+        # yt-dlp starts at the currently available live edge.
+        "live_from_start": False,
     }
     if section:
         # yt-dlp's Python API expects a callable in "download_ranges",
@@ -882,11 +894,12 @@ async def text_message(message: Message):
         pending_twitch_downloads[user_id] = text
         await message.answer(
             "🎮 <b>Какую часть трансляции скачать?</b>\n\n"
-            "• Первый час — начало записи.\n"
-            "• Средний час — час примерно из середины доступной записи.\n"
-            "• Весь стрим — может загружаться очень долго. Если эфир продолжается, "
-            "загрузка может не завершиться, пока он не закончится.\n\n"
-            "После загрузки бот автоматически начнёт анализ и нарезку.",
+            "• Первый час — начало завершённой записи (VOD).\n"
+            "• Средний час — час из середины завершённой записи (VOD).\n"
+            "• Весь стрим — для активного эфира загрузка начнётся с текущего момента "
+            "и продолжится до его завершения; это может занять много времени.\n\n"
+            "У активного эфира Twitch может не хранить предыдущие часы, поэтому выбрать "
+            "их до появления VOD не получится. После загрузки бот автоматически начнёт анализ и нарезку.",
             reply_markup=twitch_download_keyboard()
         )
         return
