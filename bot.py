@@ -494,16 +494,28 @@ def fallback_choose_clips(duration: float, transcript, observations, count: int)
 
 
 def choose_clips(duration: float, transcript, observations, count: int):
-    # Keep the prompt compact while preserving timestamps.
+    # Groq's TPM limit counts the maximum completion budget as well as input.
+    # Sample across the whole timeline and keep every field short so a long
+    # stream cannot create an oversized single request.
+    def evenly_sample(items, limit):
+        items = list(items or [])
+        if len(items) <= limit:
+            return items
+        if limit <= 1:
+            return [items[0]]
+        indexes = [round(i * (len(items) - 1) / (limit - 1)) for i in range(limit)]
+        return [items[i] for i in indexes]
+
     speech = [
-        {"start": round(float(x["start"]), 1), "end": round(float(x["end"]), 1),
-         "text": str(x["text"])[:250]}
-        for x in transcript[:250]
+        {"start": round(float(x.get("start", 0)), 1),
+         "end": round(float(x.get("end", 0)), 1),
+         "text": re.sub(r"\\s+", " ", str(x.get("text", ""))).strip()[:120]}
+        for x in evenly_sample(transcript, 100)
     ]
     visual = [
         {"time": round(float(x.get("time", 0)), 1),
-         "observation": str(x.get("observation", ""))[:160]}
-        for x in observations[:100]
+         "observation": re.sub(r"\\s+", " ", str(x.get("observation", ""))).strip()[:100]}
+        for x in evenly_sample(observations, 50)
     ]
     prompt = f"""
 Ты помогаешь выбрать интересные моменты из видео длительностью {duration:.1f} секунд.
@@ -531,7 +543,9 @@ title (короткое название).
 
     result = None
     raw = ""
-    for attempt, token_budget in enumerate((6000, 8000), start=1):
+    try:
+        # Keep the completion reservation small: the previous 6,000/8,000
+        # token budgets alone pushed requests over the 8,000 TPM ceiling.
         result = groq.chat.completions.create(
             model=GROQ_TEXT_MODEL,
             messages=[{"role": "user", "content": prompt}],
@@ -539,16 +553,20 @@ title (короткое название).
             reasoning_effort="low",
             reasoning_format="hidden",
             response_format={"type": "json_object"},
-            max_completion_tokens=token_budget,
+            max_completion_tokens=1200,
         )
         choice = result.choices[0]
         raw = (choice.message.content or "").strip()
-        if raw:
-            break
-        log.warning(
-            "Groq returned empty clip-selection output: attempt=%s finish_reason=%s usage=%s",
-            attempt, choice.finish_reason, getattr(result, "usage", None)
-        )
+        if not raw:
+            log.warning(
+                "Groq returned empty clip-selection output: finish_reason=%s usage=%s",
+                choice.finish_reason, getattr(result, "usage", None)
+            )
+    except Exception as e:
+        # A rate-limit or temporary API error should not stop local clip
+        # selection; use transcript/frame heuristics instead.
+        log.warning("Groq clip selection failed; using local fallback: %s", e)
+        return fallback_choose_clips(duration, transcript, observations, count)
 
     if not raw:
         log.warning("Groq gave no clip-selection content; using local fallback.")
