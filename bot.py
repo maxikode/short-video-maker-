@@ -39,7 +39,8 @@ WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 PORT = int(os.getenv("PORT", "10000"))
 MAX_DOWNLOAD_MB = int(os.getenv("MAX_DOWNLOAD_MB", "250"))
-MAX_VIDEO_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "90"))
+MAX_TWITCH_DOWNLOAD_MB = int(os.getenv("MAX_TWITCH_DOWNLOAD_MB", "1024"))
+MAX_VIDEO_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "360"))
 MAX_CLIPS = 10
 MIN_CLIP_SECONDS = 12
 MAX_CLIP_SECONDS = 60
@@ -257,7 +258,7 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
         "no_warnings": True,
         "retries": 3,
         "socket_timeout": 60,
-        "max_filesize": MAX_DOWNLOAD_MB * 1024 * 1024,
+        "max_filesize": MAX_TWITCH_DOWNLOAD_MB * 1024 * 1024,
         "restrictfilenames": True,
         # Twitch may expose the ongoing broadcast as a VOD. This asks yt-dlp
         # to start from the beginning when Twitch has retained that material.
@@ -279,9 +280,9 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
             "или Twitch пока не предоставляет запись для скачивания."
         )
     path = max(files, key=lambda p: p.stat().st_size)
-    if path.stat().st_size > MAX_DOWNLOAD_MB * 1024 * 1024:
+    if path.stat().st_size > MAX_TWITCH_DOWNLOAD_MB * 1024 * 1024:
         raise RuntimeError(
-            f"Файл превышает лимит {MAX_DOWNLOAD_MB} МБ. "
+            f"Файл превышает лимит Twitch {MAX_TWITCH_DOWNLOAD_MB} МБ. "
             "Можно попробовать более короткий фрагмент."
         )
     return path
