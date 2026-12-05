@@ -58,6 +58,7 @@ groq = Groq(api_key=GROQ_API_KEY, timeout=120.0, max_retries=2)
 # A persistent database can be added later if settings need to survive restarts.
 user_settings = {}
 active_users = set()
+pending_twitch_downloads = {}
 
 
 def settings_for(user_id: int):
@@ -81,6 +82,24 @@ def start_keyboard():
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
         [InlineKeyboardButton(text="ℹ️ Как пользоваться", callback_data="help")]
     ])
+
+
+def twitch_download_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏮ Первый час", callback_data="twitch_first")],
+        [InlineKeyboardButton(text="⏺ Средний час", callback_data="twitch_middle")],
+        [InlineKeyboardButton(text="🎞 Весь стрим", callback_data="twitch_full")],
+        [InlineKeyboardButton(text="Отмена", callback_data="twitch_cancel")]
+    ])
+
+
+def is_twitch_stream_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    return (
+        host == "twitch.tv" or host.endswith(".twitch.tv")
+    ) and "/clip/" not in path and "/clips/" not in path
 
 
 def safe_url(url: str) -> str:
@@ -166,6 +185,105 @@ def download_url(url: str, output_dir: Path) -> Path:
     path = max(files, key=lambda p: p.stat().st_size)
     if path.stat().st_size > MAX_DOWNLOAD_MB * 1024 * 1024:
         raise RuntimeError(f"Файл превышает лимит {MAX_DOWNLOAD_MB} МБ.")
+    return path
+
+
+def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
+    """
+    Download an authorized Twitch broadcast/VOD range.
+    'first' and 'middle' are limited to one hour. 'full' downloads the whole VOD
+    and can take a long time, especially while the broadcast is still live.
+    """
+    url = safe_url(url)
+    if mode not in ("first", "middle", "full"):
+        raise ValueError("Неизвестный вариант загрузки Twitch.")
+
+    # Read metadata first so the middle-hour range can be calculated.
+    meta_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "socket_timeout": 30,
+        "retries": 2,
+    }
+    with yt_dlp.YoutubeDL(meta_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not isinstance(info, dict):
+        raise RuntimeError("Twitch не вернул информацию о трансляции.")
+
+    duration = info.get("duration")
+    try:
+        duration = float(duration) if duration is not None else 0
+    except (TypeError, ValueError):
+        duration = 0
+
+    # For an ongoing stream, Twitch/yt-dlp may expose elapsed duration only
+    # after resolving the live VOD. Use its start timestamp as a fallback.
+    if duration <= 0:
+        started = info.get("release_timestamp") or info.get("timestamp")
+        try:
+            if started:
+                duration = max(0, time.time() - float(started))
+        except (TypeError, ValueError):
+            duration = 0
+
+    section = None
+    if mode == "first":
+        section_end = min(3600, duration) if duration > 0 else 3600
+        if section_end < MIN_CLIP_SECONDS:
+            raise RuntimeError("У трансляции пока недостаточно доступного материала.")
+        section = f"*0-{int(section_end)}"
+    elif mode == "middle":
+        if duration < 60:
+            raise RuntimeError(
+                "Не удалось определить длительность записи Twitch, поэтому нельзя надёжно выбрать середину. "
+                "Попробуй первый час или пришли ссылку на запись VOD."
+            )
+        section_start = max(0, duration / 2 - 1800)
+        section_end = min(duration, section_start + 3600)
+        if section_end - section_start < MIN_CLIP_SECONDS:
+            raise RuntimeError("В доступной записи пока недостаточно материала для среднего часа.")
+        section = f"*{int(section_start)}-{int(section_end)}"
+
+    template = str(output_dir / "source.%(ext)s")
+    opts = {
+        "outtmpl": template,
+        "format": "best[height<=480]/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+        "socket_timeout": 60,
+        "max_filesize": MAX_DOWNLOAD_MB * 1024 * 1024,
+        "restrictfilenames": True,
+        # Twitch may expose the ongoing broadcast as a VOD. This asks yt-dlp
+        # to start from the beginning when Twitch has retained that material.
+        "live_from_start": True,
+    }
+    if section:
+        opts["download_sections"] = [section]
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+
+    files = [
+        p for p in output_dir.glob("source.*")
+        if p.is_file() and p.suffix.lower() not in (".part", ".ytdl")
+    ]
+    if not files:
+        raise RuntimeError(
+            "Не удалось получить видео Twitch. Возможно, автор отключил сохранение трансляций "
+            "или Twitch пока не предоставляет запись для скачивания."
+        )
+    path = max(files, key=lambda p: p.stat().st_size)
+    if path.stat().st_size > MAX_DOWNLOAD_MB * 1024 * 1024:
+        raise RuntimeError(
+            f"Файл превышает лимит {MAX_DOWNLOAD_MB} МБ. "
+            "Можно попробовать более короткий фрагмент."
+        )
     return path
 
 
@@ -590,6 +708,59 @@ async def accept_source(message: Message, user_id: int, source_path: Path):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+@dp.callback_query(F.data.startswith("twitch_"))
+async def twitch_download_choice(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    url = pending_twitch_downloads.get(user_id)
+
+    if callback.data == "twitch_cancel":
+        pending_twitch_downloads.pop(user_id, None)
+        await callback.message.edit_text("Загрузка отменена.")
+        await callback.answer()
+        return
+
+    if not url:
+        await callback.answer("Ссылка устарела. Отправь её ещё раз.", show_alert=True)
+        return
+    if user_id in active_users:
+        await callback.answer("Сначала дождись завершения текущей обработки.", show_alert=True)
+        return
+
+    mode = callback.data.removeprefix("twitch_")
+    if mode not in ("first", "middle", "full"):
+        await callback.answer("Неизвестный вариант.", show_alert=True)
+        return
+
+    pending_twitch_downloads.pop(user_id, None)
+    active_users.add(user_id)
+    workdir = Path(tempfile.mkdtemp(prefix="svm_twitch_", dir=DATA_DIR))
+    try:
+        if mode == "first":
+            status_text = "⬇️ Загружаю первый час трансляции. После загрузки сразу начну анализ и нарезку."
+        elif mode == "middle":
+            status_text = "⬇️ Определяю длительность и загружаю средний час трансляции. После загрузки сразу начну анализ и нарезку."
+        else:
+            status_text = (
+                "⚠️ Загружаю всю запись/трансляцию. Это может занять очень много времени "
+                "и потребовать значительный объём памяти. Если эфир ещё идёт, загрузка может "
+                "продолжаться до его завершения. После загрузки сразу начну нарезку."
+            )
+        await callback.message.edit_text(status_text)
+        source = await asyncio.to_thread(download_twitch_url, url, workdir, mode)
+        await callback.message.answer("✅ Загрузка завершена. ✂️ Сразу начинаю анализ и нарезку…")
+        await process_video(callback.message, source, workdir, user_id)
+    except Exception as e:
+        log.exception("Twitch download/processing failed")
+        error_text = str(e)
+        if len(error_text) > 900:
+            error_text = error_text[-900:]
+        await callback.message.answer("❌ Не удалось скачать или обработать трансляцию Twitch.\n" + error_text)
+    finally:
+        active_users.discard(user_id)
+        shutil.rmtree(workdir, ignore_errors=True)
+        await callback.answer()
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
@@ -700,6 +871,20 @@ async def text_message(message: Message):
     if user_id in active_users:
         await message.answer("⏳ Сначала дождись завершения текущего видео.")
         return
+
+    if is_twitch_stream_url(text):
+        pending_twitch_downloads[user_id] = text
+        await message.answer(
+            "🎮 <b>Какую часть трансляции скачать?</b>\n\n"
+            "• Первый час — начало записи.\n"
+            "• Средний час — час примерно из середины доступной записи.\n"
+            "• Весь стрим — может загружаться очень долго. Если эфир продолжается, "
+            "загрузка может не завершиться, пока он не закончится.\n\n"
+            "После загрузки бот автоматически начнёт анализ и нарезку.",
+            reply_markup=twitch_download_keyboard()
+        )
+        return
+
     workdir = Path(tempfile.mkdtemp(prefix="svm_", dir=DATA_DIR))
     active_users.add(user_id)
     try:
