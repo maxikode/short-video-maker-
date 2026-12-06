@@ -653,11 +653,12 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
 
     # Blurred, enlarged background + fully visible original frame in front.
     # This avoids cutting off people/text at the sides of landscape videos.
+    # Render at 720x1280 instead of 1080x1920 to reduce CPU load on Render.
     graph = (
-        "[0:v]split=2[bg][fg];"
-        "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,boxblur=22:10[bg];"
-        "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
+        "[0:v]fps=30,split=2[bg][fg];"
+        "[bg]scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,boxblur=10:4[bg];"
+        "[fg]scale=720:1280:force_original_aspect_ratio=decrease[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
     )
     if subtitles:
@@ -669,11 +670,11 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     graph += "[vout]"
 
     args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a?",
-             "-c:v", "libx264", "-preset", "veryfast",
-             "-b:v", "2500k", "-maxrate", "3000k", "-bufsize", "6000k",
-             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+             "-threads", "2", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "96k",
              "-movflags", "+faststart", str(target)]
-    run_ffmpeg(args, timeout=600)
+    run_ffmpeg(args, timeout=900)
     return target
 
 
@@ -708,8 +709,16 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
                 "В этом видео недостаточно распознанной речи или описаний кадров."
             )
             return
-        await message.answer(f"✂️ Нашёл {len(clips)} моментов. Нарезаю клипы…")
+        status = await message.answer(
+            f"✂️ Нашёл {len(clips)} моментов. Начинаю ускоренную нарезку в 720p…"
+        )
         for idx, clip in enumerate(clips, 1):
+            await status.edit_text(
+                f"🎬 Обрабатываю клип {idx}/{len(clips)} "
+                f"({int(clip['start']//60):02}:{int(clip['start']%60):02} — "
+                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}). "
+                "Ускоренный режим 720p."
+            )
             target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"])
             caption = (
                 f"🎬 <b>{clip['title']}</b>\n"
@@ -719,6 +728,7 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
                 f"💡 {clip['reason']}"
             )
             await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
+            await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
         await message.answer("✅ Готово! Оценка интересности — ориентир ИИ, а не гарантия просмотров.")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
