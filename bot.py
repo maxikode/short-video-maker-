@@ -651,23 +651,33 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     start, end = clip["start"], clip["end"]
     args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{end-start:.3f}"]
 
-    # Blurred, enlarged background + fully visible original frame in front.
-    # This avoids cutting off people/text at the sides of landscape videos.
-    # Render at 720x1280 instead of 1080x1920 to reduce CPU load on Render.
+    # Keep the source image fully visible, but reserve blurred padding at
+    # the top and bottom. Subtitles are burned into the blurred background
+    # BEFORE the foreground video is overlaid, so they never cover the footage.
+    # A 720x1080 foreground leaves a caption area even for portrait sources.
     graph = (
-        "[0:v]fps=30,split=2[bg][fg];"
-        "[bg]scale=720:1280:force_original_aspect_ratio=increase,"
-        "crop=720:1280,boxblur=10:4[bg];"
-        "[fg]scale=720:1280:force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+        "[0:v]fps=30,split=2[bg0][fg];"
+        "[bg0]scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,boxblur=10:4[bgbase];"
     )
     if subtitles:
         srt = out_dir / f"clip_{index:02}.srt"
         make_srt(transcript, start, end, srt)
         if srt.stat().st_size:
             escaped = str(srt).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-            graph += f",subtitles='{escaped}':force_style='FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=80'"
-    graph += "[vout]"
+            graph += (
+                f"[bgbase]subtitles='{escaped}':"
+                "force_style='FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=15'[bg];"
+            )
+        else:
+            graph += "[bgbase]null[bg];"
+    else:
+        graph += "[bgbase]null[bg];"
+
+    graph += (
+        "[fg]scale=720:1080:force_original_aspect_ratio=decrease[fgscaled];"
+        "[bg][fgscaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
+    )
 
     args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a?",
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
