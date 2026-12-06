@@ -145,20 +145,70 @@ def run_ffmpeg(args, timeout=900):
 
 def probe_video(path: Path):
     import subprocess
+
+    # Twitch HLS downloads can be valid media files while the container-level
+    # duration is missing (N/A). Ask ffprobe for both format and stream duration.
     p = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-show_entries", "stream=codec_type,width,height", "-of", "json", str(path)],
-        capture_output=True, text=True, timeout=30
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type,width,height,duration,duration_ts,time_base",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=60
     )
     if p.returncode != 0:
-        raise RuntimeError("Не удалось прочитать видео. Возможно, формат не поддерживается.")
-    data = json.loads(p.stdout)
-    duration = float(data.get("format", {}).get("duration", 0))
+        raise RuntimeError(
+            "Не удалось прочитать загруженное видео. Файл может быть повреждён "
+            "или иметь неподдерживаемый формат."
+        )
+
+    try:
+        data = json.loads(p.stdout or "{}")
+    except json.JSONDecodeError:
+        data = {}
+
+    streams = data.get("streams", []) or []
+    duration = 0.0
+
+    # Prefer the container duration, then the longest known stream duration.
+    raw_duration = (data.get("format") or {}).get("duration")
+    try:
+        duration = float(raw_duration) if raw_duration not in (None, "N/A") else 0.0
+    except (TypeError, ValueError):
+        duration = 0.0
+
     if duration <= 0:
-        raise RuntimeError("Не удалось определить длительность видео.")
+        for stream in streams:
+            try:
+                stream_duration = stream.get("duration")
+                candidate = float(stream_duration) if stream_duration not in (None, "N/A") else 0.0
+                if candidate <= 0 and stream.get("duration_ts") not in (None, "N/A"):
+                    numerator, denominator = str(stream.get("time_base", "0/1")).split("/", 1)
+                    candidate = float(stream["duration_ts"]) * float(numerator) / float(denominator)
+                duration = max(duration, candidate)
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+
+    # Some transport-stream/HLS files expose duration only in FFmpeg's
+    # human-readable stream probe. This is a lightweight fallback.
+    if duration <= 0:
+        fallback = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-i", str(path)],
+            capture_output=True, text=True, timeout=60
+        )
+        diagnostic = (fallback.stderr or "") + "\\n" + (fallback.stdout or "")
+        match = re.search(r"Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)", diagnostic)
+        if match:
+            hours, minutes, seconds = match.groups()
+            duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+    if duration <= 0:
+        raise RuntimeError(
+            "Видео скачалось, но Twitch/FFmpeg не передал его длительность. "
+            "Попробуй скачать запись VOD ещё раз или выбрать более короткий фрагмент. "
+            "Если ошибка повторится, пришли ссылку на публичную запись."
+        )
     if duration > MAX_VIDEO_MINUTES * 60:
         raise RuntimeError(f"Видео слишком длинное. Максимум сейчас: {MAX_VIDEO_MINUTES} минут.")
-    streams = data.get("streams", [])
+
     has_audio = any(x.get("codec_type") == "audio" for x in streams)
     return duration, has_audio
 
