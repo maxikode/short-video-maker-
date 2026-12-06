@@ -284,8 +284,23 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
             None, [(float(start_text), float(end_text))]
         )
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except Exception as e:
+        error_text = str(e).lower()
+        if (
+            "subscriber-only" in error_text
+            or "must be logged into an account that has access" in error_text
+            or "subscribers-only" in error_text
+        ):
+            raise RuntimeError(
+                "Эта запись Twitch доступна только подписчикам канала. "
+                "Бот не может скачать её без авторизованного доступа. "
+                "Отправь публичную запись или видеофайл, который ты имеешь право обрабатывать, "
+                "либо попроси владельца канала предоставить доступную для скачивания копию."
+            ) from None
+        raise
 
     files = [
         p for p in output_dir.glob("source.*")
