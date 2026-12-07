@@ -10,6 +10,9 @@ import tempfile
 import time
 import uuid
 import ipaddress
+import sqlite3
+from datetime import datetime, timezone, timedelta
+from aiogram import BaseMiddleware
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -41,6 +44,8 @@ PORT = int(os.getenv("PORT", "10000"))
 MAX_DOWNLOAD_MB = int(os.getenv("MAX_DOWNLOAD_MB", "250"))
 MAX_TWITCH_DOWNLOAD_MB = int(os.getenv("MAX_TWITCH_DOWNLOAD_MB", "1024"))
 MAX_VIDEO_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "360"))
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "maximumusus").lstrip("@").casefold()
+STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
 MIN_CLIP_SECONDS = 12
 MAX_CLIP_SECONDS = 60
@@ -53,6 +58,8 @@ if not BOT_TOKEN or not GROQ_API_KEY:
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
+dp.message.outer_middleware(UserTrackingMiddleware())
+dp.callback_query.outer_middleware(UserTrackingMiddleware())
 groq = Groq(api_key=GROQ_API_KEY, timeout=120.0, max_retries=2)
 
 # Settings are kept in memory. On a Render restart defaults are restored.
@@ -60,6 +67,73 @@ groq = Groq(api_key=GROQ_API_KEY, timeout=120.0, max_retries=2)
 user_settings = {}
 active_users = set()
 pending_twitch_downloads = {}
+awaiting_twitch_link = set()
+
+
+def db_connect():
+    STATS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(STATS_DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_stats_db():
+    with db_connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+            first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+            videos_processed INTEGER NOT NULL DEFAULT 0,
+            clips_made INTEGER NOT NULL DEFAULT 0,
+            banned INTEGER NOT NULL DEFAULT 0
+        )""")
+
+
+def track_user(user):
+    now = datetime.now(timezone.utc).isoformat()
+    with db_connect() as conn:
+        conn.execute("""INSERT INTO users(user_id, username, first_name, first_seen, last_seen)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
+            first_name=excluded.first_name, last_seen=excluded.last_seen""",
+            (user.id, user.username or "", user.first_name or "", now, now))
+
+
+def record_completed_video(user_id, clips_count):
+    with db_connect() as conn:
+        conn.execute("UPDATE users SET videos_processed=videos_processed+1, clips_made=clips_made+? WHERE user_id=?",
+                     (int(clips_count), user_id))
+
+
+def is_admin(user):
+    return bool(user and (user.username or "").casefold() == ADMIN_USERNAME)
+
+
+def is_banned(user_id):
+    with db_connect() as conn:
+        row = conn.execute("SELECT banned FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return bool(row and row["banned"])
+
+
+class UserTrackingMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user:
+            await asyncio.to_thread(track_user, user)
+            if await asyncio.to_thread(is_banned, user.id) and not is_admin(user):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("Доступ к боту ограничен.", show_alert=True)
+                elif hasattr(event, "answer"):
+                    await event.answer("⛔ Тебе ограничен доступ к этому боту.")
+                return None
+        return await handler(event, data)
+
+
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Пользователи", callback_data="admin_users_0")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="admin_panel")]
+    ])
 
 
 def settings_for(user_id: int):
@@ -80,6 +154,7 @@ def settings_keyboard(user_id: int):
 
 def start_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✂️ Нарезка", callback_data="start_cut")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
         [InlineKeyboardButton(text="ℹ️ Как пользоваться", callback_data="help")]
     ])
@@ -804,6 +879,7 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
             )
             await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
             await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
+        await asyncio.to_thread(record_completed_video, user_id, len(clips))
         await message.answer("✅ Готово! Оценка интересности — ориентир ИИ, а не гарантия просмотров.")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -886,12 +962,123 @@ async def twitch_download_choice(callback: CallbackQuery):
 async def start(message: Message):
     await message.answer(
         "Привет! 🎬 Я <b>Short Video Maker</b>.\n\n"
-        "Отправь видео файлом или публичную ссылку — я проанализирую кадры и речь, "
-        "выберу лучшие моменты, нарежу короткие клипы и поставлю каждому оценку интересности.\n\n"
+        "Нажми «Нарезка» и отправь ссылку на завершённый стрим Twitch. "
+        "Также можно отправить видеофайл.\n\n"
         "Настройки можно изменить кнопкой ниже.",
         reply_markup=start_keyboard()
     )
 
+
+
+
+@dp.message(F.text)
+async def admin_panel_text(message: Message):
+    if (message.text or "").strip().casefold() != "админ панель":
+        return
+    if not is_admin(message.from_user):
+        await message.answer("⛔ Эта команда доступна только администратору.")
+        return
+    await message.answer("🛠 <b>Панель администратора</b>", reply_markup=admin_keyboard())
+
+
+@dp.callback_query(F.data == "admin_panel")
+async def admin_panel_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    await callback.message.edit_text("🛠 <b>Панель администратора</b>", reply_markup=admin_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_stats")
+async def admin_stats_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    with db_connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        new = conn.execute("SELECT COUNT(*) FROM users WHERE first_seen>=?", (since,)).fetchone()[0]
+        videos = conn.execute("SELECT COALESCE(SUM(videos_processed),0) FROM users").fetchone()[0]
+        clips = conn.execute("SELECT COALESCE(SUM(clips_made),0) FROM users").fetchone()[0]
+        banned = conn.execute("SELECT COUNT(*) FROM users WHERE banned=1").fetchone()[0]
+    await callback.message.edit_text(
+        f"📊 <b>Статистика</b>\n👥 Пользователей: <b>{total}</b>"
+        f"\n🆕 Новых за 24 часа: <b>{new}</b>\n🎞 Обработано видео: <b>{videos}</b>"
+        f"\n✂️ Создано клипов: <b>{clips}</b>\n🚫 Заблокировано: <b>{banned}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="👥 Пользователи", callback_data="admin_users_0")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_panel")]
+        ])
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin_users_"))
+async def admin_users_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    page = max(0, int(callback.data.rsplit("_", 1)[1]))
+    size = 8
+    with db_connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        rows = [dict(x) for x in conn.execute(
+            "SELECT user_id, username, first_name, videos_processed, clips_made, banned FROM users "
+            "ORDER BY first_seen DESC LIMIT ? OFFSET ?", (size, page * size)).fetchall()]
+    lines = [f"👥 <b>Пользователи</b> — {total}"]
+    buttons = []
+    for row in rows:
+        name = "@" + row["username"] if row["username"] else (row["first_name"] or "Без имени")
+        lines.append(f"{'🚫' if row['banned'] else '✅'} <b>{name}</b>\nID: <code>{row['user_id']}</code> · видео: {row['videos_processed']} · клипы: {row['clips_made']}")
+        label = ("🔓 Разблокировать " if row["banned"] else "🚫 Заблокировать ") + name[:16]
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"admin_ban_{row['user_id']}_{page}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"admin_users_{page-1}"))
+    if (page + 1) * size < total:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"admin_users_{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_panel")])
+    await callback.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin_ban_"))
+async def admin_ban_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        parts = callback.data.split("_")
+        target_id, page = int(parts[2]), int(parts[3])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректная команда.", show_alert=True)
+        return
+    if target_id == callback.from_user.id:
+        await callback.answer("Нельзя заблокировать самого себя.", show_alert=True)
+        return
+    with db_connect() as conn:
+        row = conn.execute("SELECT banned FROM users WHERE user_id=?", (target_id,)).fetchone()
+        if not row:
+            await callback.answer("Пользователь не найден.", show_alert=True)
+            return
+        banned = 0 if row["banned"] else 1
+        conn.execute("UPDATE users SET banned=? WHERE user_id=?", (banned, target_id))
+    await callback.answer("Пользователь заблокирован." if banned else "Пользователь разблокирован.")
+    callback.data = f"admin_users_{page}"
+    await admin_users_callback(callback)
+
+
+@dp.callback_query(F.data == "start_cut")
+async def start_cut_callback(callback: CallbackQuery):
+    awaiting_twitch_link.add(callback.from_user.id)
+    await callback.message.answer(
+        "✂️ Отправь ссылку на <b>завершённый стрим Twitch</b> (VOD).\n"
+        "Затем выберешь первый час, средний час или всю запись."
+    )
+    await callback.answer()
 
 @dp.callback_query(F.data == "settings")
 async def settings_callback(callback: CallbackQuery):
@@ -993,6 +1180,12 @@ async def text_message(message: Message):
         await message.answer("⏳ Сначала дождись завершения текущего видео.")
         return
 
+    if user_id in awaiting_twitch_link:
+        if not is_twitch_stream_url(text):
+            await message.answer("Нужна ссылка на завершённую запись Twitch (VOD). Попробуй ещё раз.")
+            return
+        awaiting_twitch_link.discard(user_id)
+
     if is_twitch_stream_url(text):
         pending_twitch_downloads[user_id] = text
         await message.answer(
@@ -1050,6 +1243,7 @@ def create_app():
 
 
 if __name__ == "__main__":
+    init_stats_db()
     if not WEBHOOK_URL:
         raise RuntimeError("Set WEBHOOK_URL to your Render service URL, for example https://your-service.onrender.com")
     web.run_app(create_app(), host="0.0.0.0", port=PORT)
