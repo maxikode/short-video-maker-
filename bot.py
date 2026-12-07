@@ -56,6 +56,20 @@ SAMPLE_INTERVAL = 8
 if not BOT_TOKEN or not GROQ_API_KEY:
     raise RuntimeError("Set BOT_TOKEN and GROQ_API_KEY environment variables.")
 
+class UserTrackingMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user:
+            await asyncio.to_thread(track_user, user)
+            if await asyncio.to_thread(is_banned, user.id) and not is_admin(user):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("Доступ к боту ограничен.", show_alert=True)
+                elif hasattr(event, "answer"):
+                    await event.answer("⛔ Тебе ограничен доступ к этому боту.")
+                return None
+        return await handler(event, data)
+
+
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 dp.message.outer_middleware(UserTrackingMiddleware())
@@ -112,20 +126,6 @@ def is_banned(user_id):
     with db_connect() as conn:
         row = conn.execute("SELECT banned FROM users WHERE user_id=?", (user_id,)).fetchone()
     return bool(row and row["banned"])
-
-
-class UserTrackingMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        user = getattr(event, "from_user", None)
-        if user:
-            await asyncio.to_thread(track_user, user)
-            if await asyncio.to_thread(is_banned, user.id) and not is_admin(user):
-                if isinstance(event, CallbackQuery):
-                    await event.answer("Доступ к боту ограничен.", show_alert=True)
-                elif hasattr(event, "answer"):
-                    await event.answer("⛔ Тебе ограничен доступ к этому боту.")
-                return None
-        return await handler(event, data)
 
 
 def admin_keyboard():
