@@ -971,7 +971,7 @@ async def start(message: Message):
 
 
 
-@dp.message(F.text)
+@dp.message(F.text.regexp(r"(?i)^админ панель$"))
 async def admin_panel_text(message: Message):
     if (message.text or "").strip().casefold() != "админ панель":
         return
