@@ -45,13 +45,13 @@ MAX_DOWNLOAD_MB = int(os.getenv("MAX_DOWNLOAD_MB", "250"))
 MAX_TWITCH_DOWNLOAD_MB = int(os.getenv("MAX_TWITCH_DOWNLOAD_MB", "1024"))
 MAX_VIDEO_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "360"))
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "0"))
+DATA_DIR = Path(os.getenv("DATA_DIR", "/tmp/short-video-maker"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
 MIN_CLIP_SECONDS = 12
 MAX_CLIP_SECONDS = 60
 SAMPLE_INTERVAL = 8
-DATA_DIR = Path(os.getenv("DATA_DIR", "/tmp/short-video-maker"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 if not BOT_TOKEN or not GROQ_API_KEY:
     raise RuntimeError("Set BOT_TOKEN and GROQ_API_KEY environment variables.")
