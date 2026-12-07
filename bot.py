@@ -44,7 +44,7 @@ PORT = int(os.getenv("PORT", "10000"))
 MAX_DOWNLOAD_MB = int(os.getenv("MAX_DOWNLOAD_MB", "250"))
 MAX_TWITCH_DOWNLOAD_MB = int(os.getenv("MAX_TWITCH_DOWNLOAD_MB", "1024"))
 MAX_VIDEO_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "360"))
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "maximumusus").lstrip("@").casefold()
+ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "0"))
 STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
 MIN_CLIP_SECONDS = 12
@@ -105,7 +105,7 @@ def record_completed_video(user_id, clips_count):
 
 
 def is_admin(user):
-    return bool(user and (user.username or "").casefold() == ADMIN_USERNAME)
+    return bool(user and ADMIN_USER_ID > 0 and user.id == ADMIN_USER_ID)
 
 
 def is_banned(user_id):
