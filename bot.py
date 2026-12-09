@@ -388,7 +388,7 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
     template = str(output_dir / "source.%(ext)s")
     opts = {
         "outtmpl": template,
-        "format": "best[height<=480]/best",
+        "format": "best[height<=480][acodec!=none]/best[acodec!=none]/best",
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
@@ -819,10 +819,11 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         "[bg][fgscaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
     )
 
-    args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a?",
+    args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a:0?",
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
              "-threads", "2", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "96k",
+             "-c:a", "aac", "-b:a", "128k",
+             "-af", "aresample=async=1:first_pts=0",
              "-movflags", "+faststart", str(target)]
     run_ffmpeg(args, timeout=900)
     return target
