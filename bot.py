@@ -388,7 +388,7 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
     template = str(output_dir / "source.%(ext)s")
     opts = {
         "outtmpl": template,
-        "format": "best[height<=480][acodec!=none]/best[acodec!=none]/best",
+        "format": "bestvideo[height<=480]+bestaudio/best[height<=480]",
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
@@ -819,13 +819,22 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         "[bg][fgscaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
     )
 
-    args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a:0?",
+    args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a?",
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
              "-threads", "2", "-pix_fmt", "yuv420p",
              "-c:a", "aac", "-b:a", "128k",
-             "-af", "aresample=async=1:first_pts=0",
+             "-max_muxing_queue_size", "2048",
              "-movflags", "+faststart", str(target)]
     run_ffmpeg(args, timeout=900)
+    # Do not silently send a muted clip when the source has an audio stream.
+    source_has_audio = probe_video(video)[1]
+    output_has_audio = probe_video(target)[1]
+    if source_has_audio and not output_has_audio:
+        target.unlink(missing_ok=True)
+        raise RuntimeError(
+            "В исходном видео есть звуковая дорожка, но FFmpeg не сохранил её в клипе. "
+            "Клип не отправлен без звука; проверь журнал Render для подробностей."
+        )
     return target
 
 
