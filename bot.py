@@ -869,7 +869,10 @@ def make_srt(transcript, start: float, end: float, path: Path):
 def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None, progress_callback=None):
     target = out_dir / f"clip_{index:02}.mp4"
     start, end = float(clip["start"]), float(clip["end"]); duration = end-start
-    args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{duration:.3f}"]
+    # Keep input options attached to their inputs; -t is an OUTPUT limit and
+    # must be placed after every -i. This is especially important with a
+    # looped lower-background video, otherwise FFmpeg may keep rendering too long.
+    args = ["-ss", f"{start:.3f}", "-i", str(video)]
     has_bg = bool(lower_bg and lower_bg.exists()); has_banner = bool(banner and banner.exists())
     if has_bg: args += ["-stream_loop", "-1", "-i", str(lower_bg)]
     banner_input = 2 if has_bg else 1
@@ -878,7 +881,9 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     if has_bg:
         graph += f"[1:v]fps=30,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
     else:
-        graph += "[0:v]fps=30,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,boxblur=18:6[bottom];"
+        # Blur a quarter-resolution copy, then upscale it. This is much cheaper
+        # than applying a large blur kernel to every 1080x960 frame.
+        graph += "[0:v]fps=30,scale=270:240:force_original_aspect_ratio=increase,crop=270:240,boxblur=4:1,scale=1080:960:flags=fast_bilinear[bottom];"
     graph += "[top][bottom]vstack=inputs=2[base];"
     if subtitles:
         srt=out_dir/f"clip_{index:02}.srt"; make_srt(transcript,start,end,srt)
@@ -894,7 +899,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
             graph += f"[{banner_input}:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
         else: graph += "[captioned]null[vout]"
     else: graph += "[captioned]null[vout]"
-    args += ["-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
+    args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
     source_has_audio=probe_video(video)[1]; output_has_audio=probe_video(target)[1]
     if source_has_audio and not output_has_audio:
