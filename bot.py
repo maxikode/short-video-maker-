@@ -806,22 +806,38 @@ title (короткое название).
 
 
 def make_srt(transcript, start: float, end: float, path: Path):
+    """Write a valid UTF-8 SubRip file with properly separated cue lines."""
     def stamp(seconds):
         ms = int(max(0, seconds) * 1000)
-        h, rem = divmod(ms, 3600000); m, rem = divmod(rem, 60000); s, milli = divmod(rem, 1000)
+        h, rem = divmod(ms, 3600000)
+        m, rem = divmod(rem, 60000)
+        s, milli = divmod(rem, 1000)
         return f"{h:02}:{m:02}:{s:02},{milli:03}"
-    rows, idx = [], 1
-    important = {"ВАЖНО", "СРОЧНО", "НИКОГДА", "ВСЕГДА", "СЕКРЕТ", "ОШИБКА", "БЕСПЛАТНО", "ПОЧЕМУ", "ТОП"}
+
+    rows = []
+    idx = 1
+    important = {"ВАЖНО", "СРОЧНО", "НИКОГДА", "ВСЕГДА", "СЕКРЕТ",
+                 "ОШИБКА", "БЕСПЛАТНО", "ПОЧЕМУ", "ТОП"}
     for seg in transcript:
-        a, b = float(seg["start"]), float(seg["end"])
-        if b <= start or a >= end: continue
+        try:
+            a, b = float(seg["start"]), float(seg["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if b <= start or a >= end:
+            continue
+        text = re.sub(r"\s+", " ", str(seg.get("text", ""))).strip()
         words = []
-        for word in re.sub(r"\\s+", " ", str(seg.get("text", ""))).strip().split():
+        for word in text.split():
             clean = re.sub(r"[^А-ЯЁA-Z]", "", word.upper())
-            words.append(f'<font color="#ff3030">{word}</font>' if clean in important else word)
+            words.append(f'<font color="#FF3030">{word}</font>' if clean in important else word)
         if words:
-            rows.append(f"{idx}\\n{stamp(max(0,a-start))} --> {stamp(min(end-start,b-start))}\\n{' '.join(words)}\\n"); idx += 1
-    path.write_text("\\n".join(rows), encoding="utf-8")
+            cue_start = max(0.0, a - start)
+            cue_end = max(cue_start + 0.05, min(end - start, b - start))
+            rows.append(f"{idx}\n{stamp(cue_start)} --> {stamp(cue_end)}\n{' '.join(words)}")
+            idx += 1
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
 
 
 def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None):
@@ -841,8 +857,8 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     if subtitles:
         srt=out_dir/f"clip_{index:02}.srt"; make_srt(transcript,start,end,srt)
         if srt.stat().st_size:
-            escaped=str(srt).replace("\\","\\\\").replace(":","\\:").replace("'","\\'")
-            graph += f"[base]subtitles='{escaped}':force_style='FontSize=30,Outline=3,Shadow=1,Alignment=2,MarginV=35'[captioned];"
+            escaped = str(srt.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+            graph += f"[base]subtitles=filename='{escaped}':force_style='FontSize=30,Outline=3,Shadow=1,Alignment=2,MarginV=35'[captioned];"
         else: graph += "[base]null[captioned];"
     else: graph += "[base]null[captioned];"
     if has_banner:
