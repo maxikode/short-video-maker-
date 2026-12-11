@@ -248,11 +248,37 @@ def safe_url(url: str) -> str:
     return url.strip()
 
 
-def run_ffmpeg(args, timeout=900):
+def run_ffmpeg(args, timeout=900, progress_callback=None, total_duration=None):
     import subprocess
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if progress_callback and total_duration and total_duration > 0:
+        command += ["-progress", "pipe:1", "-nostats"]
+        process = subprocess.Popen(
+            command + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1
+        )
+        try:
+            for line in process.stdout:
+                if line.startswith("out_time_ms="):
+                    try:
+                        seconds = int(line.split("=", 1)[1].strip()) / 1_000_000
+                        progress_callback(max(0.0, min(1.0, seconds / total_duration)))
+                    except (ValueError, TypeError):
+                        pass
+                elif line.startswith("progress=end"):
+                    progress_callback(1.0)
+            stderr = process.stderr.read()
+            return_code = process.wait(timeout=timeout)
+        except Exception:
+            process.kill()
+            process.wait()
+            raise
+        if return_code != 0:
+            raise RuntimeError((stderr or "FFmpeg error")[-1800:])
+        return subprocess.CompletedProcess(command + args, return_code, "", stderr)
+
     result = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
-        capture_output=True, text=True, timeout=timeout
+        command + args, capture_output=True, text=True, timeout=timeout
     )
     if result.returncode != 0:
         raise RuntimeError((result.stderr or "FFmpeg error")[-1800:])
@@ -840,7 +866,7 @@ def make_srt(transcript, start: float, end: float, path: Path):
     path.write_text("\n\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
 
 
-def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None):
+def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None, progress_callback=None):
     target = out_dir / f"clip_{index:02}.mp4"
     start, end = float(clip["start"]), float(clip["end"]); duration = end-start
     args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{duration:.3f}"]
@@ -868,8 +894,8 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
             graph += f"[{banner_input}:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
         else: graph += "[captioned]null[vout]"
     else: graph += "[captioned]null[vout]"
-    args += ["-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","21","-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
-    run_ffmpeg(args,timeout=1200)
+    args += ["-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
+    run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
     source_has_audio=probe_video(video)[1]; output_has_audio=probe_video(target)[1]
     if source_has_audio and not output_has_audio:
         target.unlink(missing_ok=True); raise RuntimeError("Не удалось сохранить звуковую дорожку в клипе.")
@@ -911,17 +937,37 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
             f"✂️ Нашёл {len(clips)} моментов. Собираю клипы 1080×1920…"
         )
         for idx, clip in enumerate(clips, 1):
-            await status.edit_text(
-                f"🎬 Обрабатываю клип {idx}/{len(clips)} "
-                f"({int(clip['start']//60):02}:{int(clip['start']%60):02} — "
-                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}). "
-                "Формат 9:16, 1080p."
-            )
+            clip_start, clip_end = float(clip["start"]), float(clip["end"])
+            clip_duration = max(0.1, clip_end - clip_start)
+            last_update = {"percent": -1, "time": 0.0}
+
+            async def update_render_progress(fraction):
+                percent = min(99, max(0, int(fraction * 100)))
+                now = asyncio.get_running_loop().time()
+                if percent < 100 and percent - last_update["percent"] < 5 and now - last_update["time"] < 4:
+                    return
+                last_update["percent"] = percent
+                last_update["time"] = now
+                await status.edit_text(
+                    f"🎬 Клип {idx}/{len(clips)} — примерно {percent}% готово\\n"
+                    f"⏱ Фрагмент: {int(clip_start//60):02}:{int(clip_start%60):02} — "
+                    f"{int(clip_end//60):02}:{int(clip_end%60):02}\\n"
+                    "Формат 1080×1920, 9:16."
+                )
+
+            loop = asyncio.get_running_loop()
+            def progress_from_thread(fraction):
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(update_render_progress(fraction))
+                )
+
+            await status.edit_text(f"🎬 Начинаю монтаж клипа {idx}/{len(clips)} — 0%")
             media_dir = user_media_dir(user_id)
             banner = media_dir / "banner.mp4"; lower_bg = media_dir / "background.mp4"
             target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"],
                                              banner if banner.exists() else None,
-                                             lower_bg if lower_bg.exists() else None)
+                                             lower_bg if lower_bg.exists() else None,
+                                             progress_from_thread)
             caption = (
                 f"🎬 <b>{clip['title']}</b>\n"
                 f"⭐ Интересность: <b>{clip['score']}/100</b>\n"
