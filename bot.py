@@ -797,6 +797,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{duration:.3f}"]
     has_bg = bool(lower_bg and lower_bg.exists()); has_banner = bool(banner and banner.exists())
     if has_bg: args += ["-stream_loop", "-1", "-i", str(lower_bg)]
+    banner_input = 2 if has_bg else 1
     if has_banner: args += ["-i", str(banner)]
     graph = "[0:v]fps=30,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[top];"
     if has_bg:
@@ -815,7 +816,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         insertion = 30.0 if end <= 60.0 else 90.0
         if start <= insertion < end:
             local = insertion-start
-            graph += f"[1:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
+            graph += f"[{banner_input}:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
         else: graph += "[captioned]null[vout]"
     else: graph += "[captioned]null[vout]"
     args += ["-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","21","-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
