@@ -82,6 +82,7 @@ user_settings = {}
 active_users = set()
 pending_twitch_downloads = {}
 awaiting_twitch_link = set()
+pending_media_upload = {}
 
 
 def db_connect():
@@ -140,15 +141,22 @@ def settings_for(user_id: int):
     return user_settings.setdefault(user_id, {"subtitles": True, "count": 3})
 
 
+def user_media_dir(user_id: int) -> Path:
+    path = DATA_DIR / "user_media" / str(user_id)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def settings_keyboard(user_id: int):
-    s = settings_for(user_id)
+    s = settings_for(user_id); media = user_media_dir(user_id)
     sub = "✅ С субтитрами" if s["subtitles"] else "⬜ Без субтитров"
+    banner = "✅ Баннер добавлен" if (media/"banner.mp4").exists() else "➕ Добавить баннер"
+    bg = "✅ Нижний фон добавлен" if (media/"background.mp4").exists() else "➕ Добавить фон снизу"
     rows = [[InlineKeyboardButton(text=sub, callback_data="toggle_sub")]]
-    rows.append([
-        InlineKeyboardButton(text=("✅ " if s["count"] == n else "") + str(n), callback_data=f"count_{n}")
-        for n in (1, 3, 5, 10)
-    ])
-    rows.append([InlineKeyboardButton(text="Готово", callback_data="settings_done")])
+    rows.append([InlineKeyboardButton(text=("✅ " if s["count"] == n else "") + str(n), callback_data=f"count_{n}") for n in (1,3,5,10)])
+    rows += [[InlineKeyboardButton(text=banner, callback_data="media_banner")],
+             [InlineKeyboardButton(text=bg, callback_data="media_background")],
+             [InlineKeyboardButton(text="Готово", callback_data="settings_done")]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -767,74 +775,54 @@ title (короткое название).
 def make_srt(transcript, start: float, end: float, path: Path):
     def stamp(seconds):
         ms = int(max(0, seconds) * 1000)
-        h, rem = divmod(ms, 3600000)
-        m, rem = divmod(rem, 60000)
-        s, milli = divmod(rem, 1000)
+        h, rem = divmod(ms, 3600000); m, rem = divmod(rem, 60000); s, milli = divmod(rem, 1000)
         return f"{h:02}:{m:02}:{s:02},{milli:03}"
-    rows = []
-    idx = 1
+    rows, idx = [], 1
+    important = {"ВАЖНО", "СРОЧНО", "НИКОГДА", "ВСЕГДА", "СЕКРЕТ", "ОШИБКА", "БЕСПЛАТНО", "ПОЧЕМУ", "ТОП"}
     for seg in transcript:
         a, b = float(seg["start"]), float(seg["end"])
-        if b <= start or a >= end:
-            continue
-        text = re.sub(r"\s+", " ", str(seg.get("text", ""))).strip()
-        if not text:
-            continue
-        rows.append(f"{idx}\n{stamp(max(0, a-start))} --> {stamp(min(end-start, b-start))}\n{text}\n")
-        idx += 1
-    path.write_text("\n".join(rows), encoding="utf-8")
+        if b <= start or a >= end: continue
+        words = []
+        for word in re.sub(r"\\s+", " ", str(seg.get("text", ""))).strip().split():
+            clean = re.sub(r"[^А-ЯЁA-Z]", "", word.upper())
+            words.append(f'<font color="#ff3030">{word}</font>' if clean in important else word)
+        if words:
+            rows.append(f"{idx}\\n{stamp(max(0,a-start))} --> {stamp(min(end-start,b-start))}\\n{' '.join(words)}\\n"); idx += 1
+    path.write_text("\\n".join(rows), encoding="utf-8")
 
 
-def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool):
-    """Render a vertical 9:16 short while keeping the complete source frame visible."""
+def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None):
     target = out_dir / f"clip_{index:02}.mp4"
-    start, end = clip["start"], clip["end"]
-    args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{end-start:.3f}"]
-
-    # Keep the source image fully visible, but reserve blurred padding at
-    # the top and bottom. Subtitles are burned into the blurred background
-    # BEFORE the foreground video is overlaid, so they never cover the footage.
-    # A 720x1080 foreground leaves a caption area even for portrait sources.
-    graph = (
-        "[0:v]fps=30,split=2[bg0][fg];"
-        "[bg0]scale=720:1280:force_original_aspect_ratio=increase,"
-        "crop=720:1280,boxblur=10:4[bgbase];"
-    )
-    if subtitles:
-        srt = out_dir / f"clip_{index:02}.srt"
-        make_srt(transcript, start, end, srt)
-        if srt.stat().st_size:
-            escaped = str(srt).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-            graph += (
-                f"[bgbase]subtitles='{escaped}':"
-                "force_style='FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=15'[bg];"
-            )
-        else:
-            graph += "[bgbase]null[bg];"
+    start, end = float(clip["start"]), float(clip["end"]); duration = end-start
+    args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{duration:.3f}"]
+    has_bg = bool(lower_bg and lower_bg.exists()); has_banner = bool(banner and banner.exists())
+    if has_bg: args += ["-stream_loop", "-1", "-i", str(lower_bg)]
+    if has_banner: args += ["-i", str(banner)]
+    graph = "[0:v]fps=30,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[top];"
+    if has_bg:
+        graph += f"[1:v]fps=30,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
     else:
-        graph += "[bgbase]null[bg];"
-
-    graph += (
-        "[fg]scale=720:1080:force_original_aspect_ratio=decrease[fgscaled];"
-        "[bg][fgscaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
-    )
-
-    args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a?",
-             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-             "-threads", "2", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "128k",
-             "-max_muxing_queue_size", "2048",
-             "-movflags", "+faststart", str(target)]
-    run_ffmpeg(args, timeout=900)
-    # Do not silently send a muted clip when the source has an audio stream.
-    source_has_audio = probe_video(video)[1]
-    output_has_audio = probe_video(target)[1]
+        graph += "[0:v]fps=30,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,boxblur=18:6[bottom];"
+    graph += "[top][bottom]vstack=inputs=2[base];"
+    if subtitles:
+        srt=out_dir/f"clip_{index:02}.srt"; make_srt(transcript,start,end,srt)
+        if srt.stat().st_size:
+            escaped=str(srt).replace("\\","\\\\").replace(":","\\:").replace("'","\\'")
+            graph += f"[base]subtitles='{escaped}':force_style='FontSize=30,Outline=3,Shadow=1,Alignment=2,MarginV=35'[captioned];"
+        else: graph += "[base]null[captioned];"
+    else: graph += "[base]null[captioned];"
+    if has_banner:
+        insertion = 30.0 if end <= 60.0 else 90.0
+        if start <= insertion < end:
+            local = insertion-start
+            graph += f"[1:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
+        else: graph += "[captioned]null[vout]"
+    else: graph += "[captioned]null[vout]"
+    args += ["-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","21","-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
+    run_ffmpeg(args,timeout=1200)
+    source_has_audio=probe_video(video)[1]; output_has_audio=probe_video(target)[1]
     if source_has_audio and not output_has_audio:
-        target.unlink(missing_ok=True)
-        raise RuntimeError(
-            "В исходном видео есть звуковая дорожка, но FFmpeg не сохранил её в клипе. "
-            "Клип не отправлен без звука; проверь журнал Render для подробностей."
-        )
+        target.unlink(missing_ok=True); raise RuntimeError("Не удалось сохранить звуковую дорожку в клипе.")
     return target
 
 
@@ -870,16 +858,20 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
             )
             return
         status = await message.answer(
-            f"✂️ Нашёл {len(clips)} моментов. Начинаю ускоренную нарезку в 720p…"
+            f"✂️ Нашёл {len(clips)} моментов. Собираю клипы 1080×1920…"
         )
         for idx, clip in enumerate(clips, 1):
             await status.edit_text(
                 f"🎬 Обрабатываю клип {idx}/{len(clips)} "
                 f"({int(clip['start']//60):02}:{int(clip['start']%60):02} — "
                 f"{int(clip['end']//60):02}:{int(clip['end']%60):02}). "
-                "Ускоренный режим 720p."
+                "Формат 9:16, 1080p."
             )
-            target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"])
+            media_dir = user_media_dir(user_id)
+            banner = media_dir / "banner.mp4"; lower_bg = media_dir / "background.mp4"
+            target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"],
+                                             banner if banner.exists() else None,
+                                             lower_bg if lower_bg.exists() else None)
             caption = (
                 f"🎬 <b>{clip['title']}</b>\n"
                 f"⭐ Интересность: <b>{clip['score']}/100</b>\n"
@@ -1089,6 +1081,46 @@ async def start_cut_callback(callback: CallbackQuery):
         "Затем выберешь первый час, средний час или всю запись."
     )
     await callback.answer()
+
+@dp.callback_query(F.data.in_({"media_banner", "media_background"}))
+async def choose_media_upload(callback: CallbackQuery):
+    pending_media_upload[callback.from_user.id] = "banner" if callback.data == "media_banner" else "background"
+    prompt = ("Отправь видео с ровным зелёным фоном для баннера." if callback.data == "media_banner"
+              else "Отправь видео для нижней половины клипов.")
+    await callback.message.answer(prompt)
+    await callback.answer()
+
+
+@dp.message(F.video)
+async def save_settings_video(message: Message):
+    mode = pending_media_upload.get(message.from_user.id)
+    if mode: await save_user_media(message, message.video.file_id, mode)
+
+
+@dp.message(F.document)
+async def save_settings_document(message: Message):
+    mode = pending_media_upload.get(message.from_user.id)
+    if not mode: return
+    doc=message.document
+    if not ((doc.mime_type or "").startswith("video/") or (doc.file_name or "").lower().endswith((".mp4",".mov",".mkv",".webm"))):
+        await message.answer("Нужен видеофайл."); return
+    await save_user_media(message, doc.file_id, mode)
+
+
+async def save_user_media(message: Message, file_id: str, mode: str):
+    user_id=message.from_user.id; folder=user_media_dir(user_id)
+    target=folder/("banner.mp4" if mode=="banner" else "background.mp4")
+    temp=folder/f"upload_{uuid.uuid4().hex}.mp4"; normalized=folder/f"normalized_{uuid.uuid4().hex}.mp4"
+    try:
+        tg=await bot.get_file(file_id); await bot.download_file(tg.file_path,destination=temp)
+        await asyncio.to_thread(run_ffmpeg,["-i",str(temp),"-an","-vf","fps=30","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-movflags","+faststart",str(normalized)],300)
+        normalized.replace(target)
+        await message.answer("✅ Видео сохранено.",reply_markup=settings_keyboard(user_id))
+    except Exception as e:
+        log.exception("Media upload failed"); await message.answer("Не удалось сохранить видео: "+str(e)[-350:])
+    finally:
+        temp.unlink(missing_ok=True); normalized.unlink(missing_ok=True); pending_media_upload.pop(user_id,None)
+
 
 @dp.callback_query(F.data == "settings")
 async def settings_callback(callback: CallbackQuery):
