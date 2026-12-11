@@ -889,15 +889,17 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         srt=out_dir/f"clip_{index:02}.srt"; make_srt(transcript,start,end,srt)
         if srt.stat().st_size:
             escaped = str(srt.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-            graph += f"[base]subtitles=filename='{escaped}':force_style='FontSize=30,Outline=3,Shadow=1,Alignment=2,MarginV=35'[captioned];"
+            # Place captions around the vertical center of the LOWER panel (y=960..1920),
+            # leaving the main footage in the upper panel unobstructed.
+            graph += f"[base]subtitles=filename='{escaped}':force_style='FontSize=30,Outline=3,Shadow=1,Alignment=2,MarginV=430'[captioned];"
         else: graph += "[base]null[captioned];"
     else: graph += "[base]null[captioned];"
     if has_banner:
-        insertion = 30.0 if end <= 60.0 else 90.0
-        if start <= insertion < end:
-            local = insertion-start
-            graph += f"[{banner_input}:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
-        else: graph += "[captioned]null[vout]"
+        # The source Twitch VOD can be hours long, while each exported highlight
+        # is short. Schedule the banner relative to THIS clip, not the VOD timeline.
+        # It appears halfway through the resulting clip and stays visible to its end.
+        local = duration * 0.5
+        graph += f"[{banner_input}:v]scale=432:768:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
     else: graph += "[captioned]null[vout]"
     args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
