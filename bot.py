@@ -51,8 +51,8 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/tmp/short-video-maker"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
-MIN_CLIP_SECONDS = 12
-MAX_CLIP_SECONDS = 60
+MIN_CLIP_SECONDS = 60
+MAX_CLIP_SECONDS = 180
 SAMPLE_INTERVAL = 8
 
 if not BOT_TOKEN or not GROQ_API_KEY:
@@ -736,7 +736,7 @@ def choose_clips(duration: float, transcript, observations, count: int):
 start (секунды), end (секунды), score (целое 1..100), reason (краткая причина),
 title (короткое название).
 Правила:
-- Длительность клипа от 12 до 60 секунд.
+- Длительность каждого клипа строго от 60 до 180 секунд (1–3 минуты).
 - Все таймкоды должны находиться внутри видео.
 - Выбирай наиболее содержательные фрагменты, но не требуй, чтобы момент был сенсационным.
 - Не перекрывай клипы. Если видео короткое, верни один лучший фрагмент.
@@ -745,7 +745,7 @@ title (короткое название).
     prompt += (
         "\n\nФормат ответа: "
         '{"clips":[{"start":0,"end":20,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
-        'Если видео короче 12 секунд, верни {"clips":[]}.'
+        'Если видео короче 60 секунд, верни {"clips":[]}.'
     )
 
     result = None
@@ -801,12 +801,23 @@ title (короткое название).
     cleaned = []
     for item in clips:
         try:
-            start = max(0.0, float(item["start"]))
-            end = min(duration, float(item["end"]))
-            if end - start < MIN_CLIP_SECONDS:
+            start = max(0.0, min(duration, float(item["start"])))
+            end = max(start, min(duration, float(item["end"])))
+            if duration < MIN_CLIP_SECONDS:
                 continue
-            end = min(end, start + MAX_CLIP_SECONDS)
-            if end - start >= MIN_CLIP_SECONDS:
+            # Normalize each AI suggestion to 1–3 minutes, expanding short
+            # suggestions around their midpoint while staying inside the source.
+            if end - start < MIN_CLIP_SECONDS:
+                center = (start + end) / 2.0
+                start = max(0.0, center - MIN_CLIP_SECONDS / 2.0)
+                end = min(duration, start + MIN_CLIP_SECONDS)
+                start = max(0.0, end - MIN_CLIP_SECONDS)
+            if end - start > MAX_CLIP_SECONDS:
+                center = (start + end) / 2.0
+                start = max(0.0, center - MAX_CLIP_SECONDS / 2.0)
+                end = min(duration, start + MAX_CLIP_SECONDS)
+                start = max(0.0, end - MAX_CLIP_SECONDS)
+            if MIN_CLIP_SECONDS <= end - start <= MAX_CLIP_SECONDS:
                 cleaned.append({
                     "start": start, "end": end,
                     "score": max(1, min(100, int(item.get("score", 50)))),
