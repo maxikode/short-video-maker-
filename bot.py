@@ -25,6 +25,8 @@ from aiogram.types import (
     FSInputFile, Update
 )
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from groq import Groq
@@ -70,7 +72,38 @@ class UserTrackingMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+class RetryingAiohttpSession(AiohttpSession):
+    """Retry temporary Telegram API connection failures with exponential backoff."""
+
+    async def make_request(self, bot, method, timeout=None):
+        delays = (1, 2, 4, 8, 12)
+        for attempt, delay in enumerate(delays, start=1):
+            try:
+                return await super().make_request(bot, method, timeout=timeout)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt == len(delays):
+                    log.error("Telegram API request failed after %s attempts: %s", attempt, exc)
+                    raise
+                log.warning("Temporary Telegram connection error (%s/%s): %s; retry in %ss",
+                            attempt, len(delays), exc, delay)
+                await asyncio.sleep(delay)
+            except TelegramNetworkError as exc:
+                # aiogram wraps transport-level connection errors in TelegramNetworkError.
+                message = str(exc).lower()
+                transient = any(token in message for token in (
+                    "clientconnectorerror", "connection reset", "serverdisconnectederror",
+                    "temporarily unavailable", "timeout", "cannot connect to host"
+                ))
+                if not transient or attempt == len(delays):
+                    raise
+                log.warning("Temporary Telegram API error (%s/%s): %s; retry in %ss",
+                            attempt, len(delays), exc, delay)
+                await asyncio.sleep(delay)
+
+
+telegram_session = RetryingAiohttpSession()
+bot = Bot(BOT_TOKEN, session=telegram_session,
+          default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 dp.message.outer_middleware(UserTrackingMiddleware())
 dp.callback_query.outer_middleware(UserTrackingMiddleware())
