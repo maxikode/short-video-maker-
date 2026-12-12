@@ -32,10 +32,18 @@ UPLOAD_TYPES = {
 }
 
 
-def menu(user_id: int) -> InlineKeyboardMarkup:
+def get_session(user_id: int) -> dict:
+    """Return a normalized session structure for this user."""
     state = sessions.setdefault(user_id, {})
+    state.setdefault("files", {})
+    return state
+
+
+def menu(user_id: int) -> InlineKeyboardMarkup:
+    state = get_session(user_id)
+    files = state["files"]
     def label(key, title):
-        return ("✅ " if state.get(key) else "➕ ") + title
+        return ("✅ " if files.get(key) and Path(files[key]).is_file() else "➕ ") + title
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=label("banner", "Добавить баннер"), callback_data="upload:banner")],
         [InlineKeyboardButton(text=label("background", "Добавить фон снизу"), callback_data="upload:background")],
@@ -47,7 +55,7 @@ def menu(user_id: int) -> InlineKeyboardMarkup:
 
 @dp.message(CommandStart())
 async def start(message: Message):
-    sessions.setdefault(message.from_user.id, {})
+    get_session(message.from_user.id)
     await message.answer(
         "Привет! Это отдельный бот для монтажа видео.\n\n"
         "Загрузи три файла: баннер с зелёным фоном, видео для нижней половины "
@@ -62,7 +70,7 @@ async def choose_upload(callback: CallbackQuery):
     if key not in UPLOAD_TYPES:
         await callback.answer("Неизвестный тип файла", show_alert=True)
         return
-    sessions.setdefault(callback.from_user.id, {})["awaiting"] = key
+    get_session(callback.from_user.id)["awaiting"] = key
     prompts = {
         "banner": "Отправь видео баннера. Желательно, чтобы фон был ровного зелёного цвета.",
         "background": "Отправь видео, которое будет занимать нижнюю половину итогового ролика.",
@@ -86,9 +94,11 @@ async def reset(callback: CallbackQuery):
 
 
 async def get_video_file(message: Message):
+    # The user has already selected a video slot, so accept Telegram documents
+    # even when Telegram reports a missing or generic MIME type.
     if message.video:
         return message.video
-    if message.document and (message.document.mime_type or "").startswith("video/"):
+    if message.document:
         return message.document
     return None
 
@@ -96,7 +106,7 @@ async def get_video_file(message: Message):
 @dp.message(F.video | F.document)
 async def receive_video(message: Message):
     user_id = message.from_user.id
-    state = sessions.setdefault(user_id, {"files": {}})
+    state = get_session(user_id)
     key = state.get("awaiting")
     if key not in UPLOAD_TYPES:
         await message.answer("Сначала выбери, какой файл добавить, с помощью кнопок меню.", reply_markup=menu(user_id))
@@ -122,13 +132,22 @@ async def receive_video(message: Message):
         await message.answer("Не удалось скачать файл из Telegram. Попробуй отправить его ещё раз.")
         return
 
-    files = state.setdefault("files", {})
+    files = state["files"]
     previous = files.get(key)
     if previous:
         Path(previous).unlink(missing_ok=True)
     files[key] = str(target)
     state.pop("awaiting", None)
-    await message.answer(f"✅ Файл «{UPLOAD_TYPES[key][0]}» сохранён.", reply_markup=menu(user_id))
+    saved_count = sum(
+        1 for name in UPLOAD_TYPES
+        if files.get(name) and Path(files[name]).is_file()
+    )
+    log.info("Saved %s for user %s at %s (%s/%s files)", key, user_id, target, saved_count, len(UPLOAD_TYPES))
+    await message.answer(
+        f"✅ Файл «{UPLOAD_TYPES[key][0]}» сохранён.\n"
+        f"Добавлено файлов: {saved_count}/{len(UPLOAD_TYPES)}.",
+        reply_markup=menu(user_id)
+    )
 
 
 def probe_duration(path: Path) -> float:
@@ -179,8 +198,8 @@ def render(main: Path, background: Path, banner: Path, output: Path):
 @dp.callback_query(F.data == "render")
 async def render_callback(callback: CallbackQuery):
     user_id = callback.from_user.id
-    state = sessions.setdefault(user_id, {"files": {}})
-    files = state.get("files", {})
+    state = get_session(user_id)
+    files = state["files"]
     missing = [UPLOAD_TYPES[k][0] for k in UPLOAD_TYPES if not files.get(k) or not Path(files[k]).exists()]
     if missing:
         await callback.answer("Не хватает файлов", show_alert=True)
