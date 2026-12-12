@@ -49,9 +49,11 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/tmp/short-video-maker"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
-MIN_CLIP_SECONDS = 12
-MAX_CLIP_SECONDS = 60
-SAMPLE_INTERVAL = 8
+MIN_CLIP_SECONDS = 60
+MAX_CLIP_SECONDS = 180
+# Reduce serial FFmpeg launches and Groq vision calls on long VODs.
+SAMPLE_INTERVAL = 30
+MAX_ANALYSIS_FRAMES = 36
 
 if not BOT_TOKEN or not GROQ_API_KEY:
     raise RuntimeError("Set BOT_TOKEN and GROQ_API_KEY environment variables.")
@@ -452,7 +454,7 @@ def extract_frames(video: Path, out_dir: Path, duration: float):
     frames_dir = out_dir / "frames"
     frames_dir.mkdir(exist_ok=True)
     # Evenly sample the whole timeline; cap API calls and processing time.
-    count = min(180, max(1, int(duration // SAMPLE_INTERVAL) + 1))
+    count = min(MAX_ANALYSIS_FRAMES, max(1, int(duration // SAMPLE_INTERVAL) + 1))
     interval = max(SAMPLE_INTERVAL, duration / count)
     timestamps = [max(0.0, min(duration - 0.2, i * interval)) for i in range(count)]
     paths = []
@@ -672,7 +674,7 @@ def choose_clips(duration: float, transcript, observations, count: int):
 start (секунды), end (секунды), score (целое 1..100), reason (краткая причина),
 title (короткое название).
 Правила:
-- Длительность клипа от 12 до 60 секунд.
+- Длительность клипа от 60 до 180 секунд.
 - Все таймкоды должны находиться внутри видео.
 - Выбирай наиболее содержательные фрагменты, но не требуй, чтобы момент был сенсационным.
 - Не перекрывай клипы. Если видео короткое, верни один лучший фрагмент.
@@ -681,7 +683,7 @@ title (короткое название).
     prompt += (
         "\n\nФормат ответа: "
         '{"clips":[{"start":0,"end":20,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
-        'Если видео короче 12 секунд, верни {"clips":[]}.'
+        'Если видео короче 60 секунд, верни {"clips":[]}.'
     )
 
     result = None
@@ -838,14 +840,14 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
         duration, has_audio = await asyncio.to_thread(probe_video, source)
         frames = await asyncio.to_thread(extract_frames, source, workdir, duration)
         observations = []
-        for i in range(0, len(frames), 3):
+        for i in range(0, len(frames), 6):
             try:
-                batch = frames[i:i+3]
+                batch = frames[i:i+6]
                 found = await asyncio.to_thread(analyze_frame_batch, batch)
                 observations.extend(found)
                 # Stay below the typical Free-tier vision request-per-minute limit.
-                if i + 3 < len(frames):
-                    await asyncio.sleep(2.1)
+                if i + 6 < len(frames):
+                    await asyncio.sleep(1.0)
             except Exception as e:
                 log.warning("Vision batch failed: %s", e)
         transcript = []
