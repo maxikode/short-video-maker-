@@ -1106,14 +1106,21 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
             )
             try:
                 await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
-            except Exception as upload_error:
-                log.exception("Telegram clip upload failed: %s", upload_error)
-                await message.answer(
-                    f"⚠️ Клип {idx} создан, но Telegram не принял файл "
-                    f"({target.stat().st_size / 1024 / 1024:.1f} МБ).\\n"
-                    f"Ошибка отправки: {str(upload_error)[:500]}"
-                )
-                return
+            except Exception as video_error:
+                log.exception("Telegram video upload failed; trying document upload: %s", video_error)
+                try:
+                    await message.answer_document(
+                        FSInputFile(target),
+                        caption=f"🎬 Клип {idx}/{len(clips)}. Видео отправлено как файл."
+                    )
+                except Exception as document_error:
+                    log.exception("Telegram document upload also failed: %s", document_error)
+                    await message.answer(
+                        f"⚠️ Клип {idx} создан, но Telegram не смог его принять "
+                        f"({target.stat().st_size / 1024 / 1024:.1f} МБ).\\n"
+                        f"Видео: {str(video_error)[:250]}\\nФайл: {str(document_error)[:250]}"
+                    )
+                    return
             await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
         await asyncio.to_thread(record_completed_video, user_id, len(clips))
         await message.answer("✅ Готово! Оценка интересности — ориентир ИИ, а не гарантия просмотров.")
