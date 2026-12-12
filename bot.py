@@ -250,40 +250,67 @@ def safe_url(url: str) -> str:
 
 def run_ffmpeg(args, timeout=900, progress_callback=None, total_duration=None):
     import subprocess
+    import selectors
+    import tempfile
+    import time
+
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
-    if progress_callback and total_duration and total_duration > 0:
+    track_progress = bool(progress_callback and total_duration and total_duration > 0)
+    if track_progress:
         command += ["-progress", "pipe:1", "-nostats"]
+
+    # Drain FFmpeg output while it runs. Previously stderr was not read until
+    # stdout closed; a full stderr pipe could block FFmpeg and freeze progress.
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as error_log:
         process = subprocess.Popen(
-            command + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1
+            command + args,
+            stdout=subprocess.PIPE if track_progress else subprocess.DEVNULL,
+            stderr=error_log,
+            text=True,
+            bufsize=1 if track_progress else -1,
         )
         try:
-            for line in process.stdout:
-                if line.startswith("out_time_ms="):
-                    try:
-                        seconds = int(line.split("=", 1)[1].strip()) / 1_000_000
-                        progress_callback(max(0.0, min(1.0, seconds / total_duration)))
-                    except (ValueError, TypeError):
-                        pass
-                elif line.startswith("progress=end"):
-                    progress_callback(1.0)
-            stderr = process.stderr.read()
-            return_code = process.wait(timeout=timeout)
+            if track_progress:
+                selector = selectors.DefaultSelector()
+                selector.register(process.stdout, selectors.EVENT_READ)
+                deadline = time.monotonic() + timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command + args, timeout)
+                    events = selector.select(timeout=min(1.0, remaining))
+                    if not events:
+                        if process.poll() is not None:
+                            break
+                        continue
+                    line = process.stdout.readline()
+                    if not line:
+                        if process.poll() is not None:
+                            break
+                        continue
+                    if line.startswith("out_time_ms="):
+                        try:
+                            seconds = int(line.split("=", 1)[1].strip()) / 1_000_000
+                            progress_callback(max(0.0, min(1.0, seconds / total_duration)))
+                        except (ValueError, TypeError):
+                            pass
+                    elif line.startswith("progress=end"):
+                        progress_callback(1.0)
+                selector.close()
+            return_code = process.wait(timeout=max(1, timeout))
         except Exception:
             process.kill()
             process.wait()
             raise
+        finally:
+            if process.stdout:
+                process.stdout.close()
+
+        error_log.seek(0)
+        stderr = error_log.read()
         if return_code != 0:
             raise RuntimeError((stderr or "FFmpeg error")[-1800:])
         return subprocess.CompletedProcess(command + args, return_code, "", stderr)
-
-    result = subprocess.run(
-        command + args, capture_output=True, text=True, timeout=timeout
-    )
-    if result.returncode != 0:
-        raise RuntimeError((result.stderr or "FFmpeg error")[-1800:])
-    return result
-
 
 def probe_video(path: Path):
     import subprocess
