@@ -1098,10 +1098,10 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
                                              progress_from_thread)
             await asyncio.to_thread(make_telegram_upload_safe, target)
             caption = (
-                f"🎬 <b>{str(clip.get('title', 'Интересный момент'))[:120]}</b>\\n"
-                f"⭐ Интересность: <b>{int(clip.get('score', 0))}/100</b>\\n"
+                f"🎬 <b>{str(clip.get('title', 'Интересный момент'))[:120]}</b>\n"
+                f"⭐ Интересность: <b>{int(clip.get('score', 0))}/100</b>\n"
                 f"⏱ {int(clip['start']//60):02}:{int(clip['start']%60):02} — "
-                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}\\n"
+                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}\n"
                 f"💡 {str(clip.get('reason', ''))[:350]}"
             )
             try:
@@ -1117,8 +1117,8 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
                     log.exception("Telegram document upload also failed: %s", document_error)
                     await message.answer(
                         f"⚠️ Клип {idx} создан, но Telegram не смог его принять "
-                        f"({target.stat().st_size / 1024 / 1024:.1f} МБ).\\n"
-                        f"Видео: {str(video_error)[:250]}\\nФайл: {str(document_error)[:250]}"
+                        f"({target.stat().st_size / 1024 / 1024:.1f} МБ).\n"
+                        f"Видео: {str(video_error)[:250]}\nФайл: {str(document_error)[:250]}"
                     )
                     return
             await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
