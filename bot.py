@@ -52,7 +52,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
 MIN_CLIP_SECONDS = 60
-MAX_CLIP_SECONDS = 180
+MAX_CLIP_SECONDS = 120
 SAMPLE_INTERVAL = 8
 
 if not BOT_TOKEN or not GROQ_API_KEY:
@@ -649,7 +649,7 @@ def fallback_choose_clips(duration: float, transcript, observations, count: int)
     if duration < MIN_CLIP_SECONDS:
         return []
 
-    window_len = min(MAX_CLIP_SECONDS, max(30.0, MIN_CLIP_SECONDS))
+    window_len = min(MAX_CLIP_SECONDS, max(float(MIN_CLIP_SECONDS), 90.0))
     window_len = min(window_len, duration)
     anchors = []
 
@@ -763,7 +763,7 @@ def choose_clips(duration: float, transcript, observations, count: int):
 start (секунды), end (секунды), score (целое 1..100), reason (краткая причина),
 title (короткое название).
 Правила:
-- Длительность каждого клипа строго от 60 до 180 секунд (1–3 минуты).
+- Длительность каждого клипа строго от 60 до 120 секунд (1–2 минуты).
 - Все таймкоды должны находиться внутри видео.
 - Выбирай наиболее содержательные фрагменты, но не требуй, чтобы момент был сенсационным.
 - Не перекрывай клипы. Если видео короткое, верни один лучший фрагмент.
@@ -771,7 +771,7 @@ title (короткое название).
 """
     prompt += (
         "\n\nФормат ответа: "
-        '{"clips":[{"start":0,"end":20,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
+        '{"clips":[{"start":0,"end":90,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
         'Если видео короче 60 секунд, верни {"clips":[]}.'
     )
 
@@ -870,38 +870,53 @@ title (короткое название).
 
 
 def make_srt(transcript, start: float, end: float, path: Path):
-    """Write a valid UTF-8 SubRip file with properly separated cue lines."""
+    """Write ASS subtitles positioned in the lower panel, with important words in red."""
     def stamp(seconds):
-        ms = int(max(0, seconds) * 1000)
-        h, rem = divmod(ms, 3600000)
-        m, rem = divmod(rem, 60000)
-        s, milli = divmod(rem, 1000)
-        return f"{h:02}:{m:02}:{s:02},{milli:03}"
+        cs = int(max(0, seconds) * 100)
+        h, rem = divmod(cs, 360000)
+        m, rem = divmod(rem, 6000)
+        s, centi = divmod(rem, 100)
+        return f"{h}:{m:02}:{s:02}.{centi:02}"
 
-    rows = []
-    idx = 1
     important = {"ВАЖНО", "СРОЧНО", "НИКОГДА", "ВСЕГДА", "СЕКРЕТ",
                  "ОШИБКА", "БЕСПЛАТНО", "ПОЧЕМУ", "ТОП"}
-    for seg in transcript:
+    rows = [
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920",
+        "WrapStyle: 2", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Default,DejaVu Sans,58,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,5,50,50,0,1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    ]
+    for seg in transcript or []:
         try:
             a, b = float(seg["start"]), float(seg["end"])
         except (KeyError, TypeError, ValueError):
             continue
         if b <= start or a >= end:
             continue
-        text = re.sub(r"\s+", " ", str(seg.get("text", ""))).strip()
+        text = re.sub(r"\\s+", " ", str(seg.get("text", ""))).strip()
+        if not text:
+            continue
         words = []
         for word in text.split():
             clean = re.sub(r"[^А-ЯЁA-Z]", "", word.upper())
-            words.append(f'<font color="#FF3030">{word}</font>' if clean in important else word)
-        if words:
-            cue_start = max(0.0, a - start)
-            cue_end = max(cue_start + 0.05, min(end - start, b - start))
-            rows.append(f"{idx}\n{stamp(cue_start)} --> {stamp(cue_end)}\n{' '.join(words)}")
-            idx += 1
+            escaped = word.replace("{", "\\{").replace("}", "\\}")
+            if clean in important:
+                words.append("{\\c&H000000FF&}" + escaped + "{\\c&H00FFFFFF&}")
+            else:
+                words.append(escaped)
+        # Keep each subtitle cue compact; ASS wraps naturally at two lines.
+        caption = " ".join(words)
+        if len(caption) > 110:
+            caption = caption[:107].rsplit(" ", 1)[0] + "…"
+        cue_start = max(0.0, a - start)
+        cue_end = max(cue_start + 0.05, min(end - start, b - start))
+        rows.append(f"Dialogue: 0,{stamp(cue_start)},{stamp(cue_end)},Default,,0,0,0,,{{\\pos(540,1440)}}{caption}")
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None, progress_callback=None):
@@ -917,16 +932,16 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     if has_banner: args += ["-i", str(banner)]
     # Render at 24 fps instead of 30: Full HD resolution is preserved while
     # 20% fewer frames are processed, helping low-CPU hosts.
-    graph = "[0:v]fps=24,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960[top];"
+    graph = "[0:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960[top];"
     if has_bg:
-        graph += f"[1:v]fps=24,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
+        graph += f"[1:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
     else:
         # Use a solid black lower panel instead of generating a blurred copy.
         # This avoids an extra video scaling/blur branch and reduces CPU load.
-        graph += "color=c=black:s=1080x960:r=24:d=3600[bottom];"
+        graph += "color=c=black:s=1080x960:r=30:d=3600[bottom];"
     graph += "[top][bottom]vstack=inputs=2[base];"
     if subtitles:
-        srt=out_dir/f"clip_{index:02}.srt"; make_srt(transcript,start,end,srt)
+        srt=out_dir/f"clip_{index:02}.ass"; make_srt(transcript,start,end,srt)
         if srt.stat().st_size:
             escaped = str(srt.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
             # Place captions around the vertical center of the LOWER panel (y=960..1920),
@@ -938,15 +953,48 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         # The source Twitch VOD can be hours long, while each exported highlight
         # is short. Schedule the banner relative to THIS clip, not the VOD timeline.
         # It appears halfway through the resulting clip and stays visible to its end.
-        local = duration * 0.5
-        graph += f"[{banner_input}:v]fps=24,scale=432:768:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{local:.3f})'[vout]"
+        graph += f"[{banner_input}:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='between(t,30,35)+between(t,90,95)'[vout]"
     else: graph += "[captioned]null[vout]"
-    args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","24","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
+    args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
     source_has_audio=probe_video(video)[1]; output_has_audio=probe_video(target)[1]
+    qc_video_output(target, duration, source_has_audio, banner=has_banner)
     if source_has_audio and not output_has_audio:
         target.unlink(missing_ok=True); raise RuntimeError("Не удалось сохранить звуковую дорожку в клипе.")
     return target
+
+
+def qc_video_output(path: Path, expected_duration: float, source_has_audio: bool, banner: bool = False):
+    """Lightweight post-render QC: dimensions, duration, frame rate and audio presence."""
+    import subprocess
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type,width,height,avg_frame_rate",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=60
+    )
+    if probe.returncode != 0:
+        raise RuntimeError("QC: не удалось проверить готовый клип через ffprobe.")
+    try:
+        data = json.loads(probe.stdout or "{}")
+        streams = data.get("streams", [])
+        video_stream = next(x for x in streams if x.get("codec_type") == "video")
+        actual_duration = float((data.get("format") or {}).get("duration") or 0)
+        fps_text = str(video_stream.get("avg_frame_rate", "0/1"))
+        numerator, denominator = fps_text.split("/", 1)
+        fps = float(numerator) / max(float(denominator), 1.0)
+    except (ValueError, TypeError, StopIteration, json.JSONDecodeError):
+        raise RuntimeError("QC: готовый клип имеет некорректные или неполные метаданные.") from None
+    if (int(video_stream.get("width", 0)), int(video_stream.get("height", 0))) != (1080, 1920):
+        raise RuntimeError("QC: итоговое разрешение отличается от 1080×1920.")
+    if not (MIN_CLIP_SECONDS <= actual_duration <= MAX_CLIP_SECONDS + 1):
+        raise RuntimeError(f"QC: длительность клипа {actual_duration:.1f} сек. вне диапазона 60–120 сек.")
+    if abs(fps - 30) > 0.2:
+        raise RuntimeError(f"QC: частота кадров {fps:.2f} FPS вместо 30 FPS.")
+    if source_has_audio and not any(x.get("codec_type") == "audio" for x in streams):
+        raise RuntimeError("QC: в исходном видео был звук, но в готовом клипе аудиодорожка отсутствует.")
+    if banner and not (path.exists() and path.stat().st_size > 0):
+        raise RuntimeError("QC: включён баннер, но итоговый файл пуст.")
 
 
 async def process_video(message: Message, source: Path, workdir: Path, user_id: int):
