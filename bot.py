@@ -958,7 +958,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         # Play the uploaded green-screen banner once, starting 30 seconds before
         # the end: a 60s clip starts it at 0:30, a 120s clip at 1:30.
         banner_start = max(0.0, duration - 30.0)
-        graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:1920:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})'[vout]"
+        graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:1920:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})':eof_action=pass[vout]"
     else: graph += "[captioned]null[vout]"
     args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
@@ -1265,8 +1265,29 @@ async def admin_ban_callback(callback: CallbackQuery):
         banned = 0 if row["banned"] else 1
         conn.execute("UPDATE users SET banned=? WHERE user_id=?", (banned, target_id))
     await callback.answer("Пользователь заблокирован." if banned else "Пользователь разблокирован.")
-    callback.data = f"admin_users_{page}"
-    await admin_users_callback(callback)
+    # CallbackQuery.data is immutable in aiogram; render the updated page directly.
+    size = 8
+    with db_connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        rows = [dict(x) for x in conn.execute(
+            "SELECT user_id, username, first_name, videos_processed, clips_made, banned FROM users "
+            "ORDER BY first_seen DESC LIMIT ? OFFSET ?", (size, page * size)).fetchall()]
+    lines = [f"👥 <b>Пользователи</b> — {total}"]
+    buttons = []
+    for row in rows:
+        name = "@" + row["username"] if row["username"] else (row["first_name"] or "Без имени")
+        lines.append(f"{'🚫' if row['banned'] else '✅'} <b>{name}</b>\\nID: <code>{row['user_id']}</code> · видео: {row['videos_processed']} · клипы: {row['clips_made']}")
+        label = ("🔓 Разблокировать " if row["banned"] else "🚫 Заблокировать ") + name[:16]
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"admin_ban_{row['user_id']}_{page}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"admin_users_{page-1}"))
+    if (page + 1) * size < total:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"admin_users_{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_panel")])
+    await callback.message.edit_text("\\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 @dp.callback_query(F.data == "start_cut")
