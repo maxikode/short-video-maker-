@@ -58,8 +58,6 @@ if not BOT_TOKEN or not GROQ_API_KEY:
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
-dp.message.outer_middleware(UserTrackingMiddleware())
-dp.callback_query.outer_middleware(UserTrackingMiddleware())
 groq = Groq(api_key=GROQ_API_KEY, timeout=120.0, max_retries=2)
 
 # Settings are kept in memory. On a Render restart defaults are restored.
@@ -126,6 +124,11 @@ class UserTrackingMiddleware(BaseMiddleware):
                     await event.answer("⛔ Тебе ограничен доступ к этому боту.")
                 return None
         return await handler(event, data)
+
+
+# Register middleware only after its class has been defined.
+dp.message.outer_middleware(UserTrackingMiddleware())
+dp.callback_query.outer_middleware(UserTrackingMiddleware())
 
 
 def admin_keyboard():
