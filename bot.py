@@ -974,10 +974,8 @@ async def start(message: Message):
 
 
 
-@dp.message(F.text)
+@dp.message(F.text.casefold() == "админ панель")
 async def admin_panel_text(message: Message):
-    if (message.text or "").strip().casefold() != "админ панель":
-        return
     if not is_admin(message.from_user):
         await message.answer("⛔ Эта команда доступна только администратору.")
         return
