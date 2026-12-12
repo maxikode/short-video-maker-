@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: montage-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile.montage
+    plan: free
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: MAX_UPLOAD_MB
+        value: "190"
