@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -211,7 +213,27 @@ async def render_callback(callback: CallbackQuery):
         output.unlink(missing_ok=True)
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"status":"ok","service":"montage-bot"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 async def main():
+    start_health_server()
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
