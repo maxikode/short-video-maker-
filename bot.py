@@ -932,8 +932,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     if has_bg: args += ["-stream_loop", "-1", "-i", str(lower_bg)]
     banner_input = 2 if has_bg else 1
     if has_banner: args += ["-i", str(banner)]
-    # Render at 24 fps instead of 30: Full HD resolution is preserved while
-    # 20% fewer frames are processed, helping low-CPU hosts.
+    # Render in vertical 1080×1920 at 30 fps as requested.
     graph = "[0:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960[top];"
     if has_bg:
         graph += f"[1:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
@@ -1381,7 +1380,7 @@ async def help_callback(callback: CallbackQuery):
         "1. Отправь видео как файл или пришли публичную ссылку.\n"
         "2. В настройках выбери субтитры и количество клипов.\n"
         "3. Дождись анализа — бот отправит выбранные фрагменты с оценкой 1–100.\n\n"
-        f"Ограничения текущей версии: до {MAX_VIDEO_MINUTES} минут и {MAX_DOWNLOAD_MB} МБ для ссылок. "
+        f"Длительность итогового клипа: 60–120 секунд; ограничение исходной записи: до {MAX_VIDEO_MINUTES} минут и {MAX_DOWNLOAD_MB} МБ для ссылок. "
         "Лимит Telegram на скачивание файлов ботом также действует."
     )
     await callback.answer()
