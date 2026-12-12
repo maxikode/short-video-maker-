@@ -13,7 +13,6 @@ import ipaddress
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from aiogram import BaseMiddleware
-from aiogram.dispatcher.event.bases import SkipHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -26,8 +25,6 @@ from aiogram.types import (
     FSInputFile, Update
 )
 from aiogram.client.default import DefaultBotProperties
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramNetworkError
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from groq import Groq
@@ -52,60 +49,14 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/tmp/short-video-maker"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3")))
 MAX_CLIPS = 10
-MIN_CLIP_SECONDS = 60
-MAX_CLIP_SECONDS = 120
-TELEGRAM_UPLOAD_LIMIT_BYTES = 48 * 1024 * 1024  # margin below Telegram's 50 MB Bot API limit
+MIN_CLIP_SECONDS = 12
+MAX_CLIP_SECONDS = 60
 SAMPLE_INTERVAL = 8
 
 if not BOT_TOKEN or not GROQ_API_KEY:
     raise RuntimeError("Set BOT_TOKEN and GROQ_API_KEY environment variables.")
 
-class UserTrackingMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        user = getattr(event, "from_user", None)
-        if user:
-            await asyncio.to_thread(track_user, user)
-            if await asyncio.to_thread(is_banned, user.id) and not is_admin(user):
-                if isinstance(event, CallbackQuery):
-                    await event.answer("Доступ к боту ограничен.", show_alert=True)
-                elif hasattr(event, "answer"):
-                    await event.answer("⛔ Тебе ограничен доступ к этому боту.")
-                return None
-        return await handler(event, data)
-
-
-class RetryingAiohttpSession(AiohttpSession):
-    """Retry temporary Telegram API connection failures with exponential backoff."""
-
-    async def make_request(self, bot, method, timeout=None):
-        delays = (1, 2, 4, 8, 12)
-        for attempt, delay in enumerate(delays, start=1):
-            try:
-                return await super().make_request(bot, method, timeout=timeout)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if attempt == len(delays):
-                    log.error("Telegram API request failed after %s attempts: %s", attempt, exc)
-                    raise
-                log.warning("Temporary Telegram connection error (%s/%s): %s; retry in %ss",
-                            attempt, len(delays), exc, delay)
-                await asyncio.sleep(delay)
-            except TelegramNetworkError as exc:
-                # aiogram wraps transport-level connection errors in TelegramNetworkError.
-                message = str(exc).lower()
-                transient = any(token in message for token in (
-                    "clientconnectorerror", "connection reset", "serverdisconnectederror",
-                    "temporarily unavailable", "timeout", "cannot connect to host"
-                ))
-                if not transient or attempt == len(delays):
-                    raise
-                log.warning("Temporary Telegram API error (%s/%s): %s; retry in %ss",
-                            attempt, len(delays), exc, delay)
-                await asyncio.sleep(delay)
-
-
-telegram_session = RetryingAiohttpSession()
-bot = Bot(BOT_TOKEN, session=telegram_session,
-          default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 dp.message.outer_middleware(UserTrackingMiddleware())
 dp.callback_query.outer_middleware(UserTrackingMiddleware())
@@ -117,7 +68,6 @@ user_settings = {}
 active_users = set()
 pending_twitch_downloads = {}
 awaiting_twitch_link = set()
-pending_media_upload = {}
 
 
 def db_connect():
@@ -164,6 +114,20 @@ def is_banned(user_id):
     return bool(row and row["banned"])
 
 
+class UserTrackingMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user:
+            await asyncio.to_thread(track_user, user)
+            if await asyncio.to_thread(is_banned, user.id) and not is_admin(user):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("Доступ к боту ограничен.", show_alert=True)
+                elif hasattr(event, "answer"):
+                    await event.answer("⛔ Тебе ограничен доступ к этому боту.")
+                return None
+        return await handler(event, data)
+
+
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👥 Пользователи", callback_data="admin_users_0")],
@@ -176,22 +140,15 @@ def settings_for(user_id: int):
     return user_settings.setdefault(user_id, {"subtitles": True, "count": 3})
 
 
-def user_media_dir(user_id: int) -> Path:
-    path = DATA_DIR / "user_media" / str(user_id)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def settings_keyboard(user_id: int):
-    s = settings_for(user_id); media = user_media_dir(user_id)
+    s = settings_for(user_id)
     sub = "✅ С субтитрами" if s["subtitles"] else "⬜ Без субтитров"
-    banner = "✅ Баннер добавлен" if (media/"banner.mp4").exists() else "➕ Добавить баннер"
-    bg = "✅ Нижний фон добавлен" if (media/"background.mp4").exists() else "➕ Добавить фон снизу"
     rows = [[InlineKeyboardButton(text=sub, callback_data="toggle_sub")]]
-    rows.append([InlineKeyboardButton(text=("✅ " if s["count"] == n else "") + str(n), callback_data=f"count_{n}") for n in (1,3,5,10)])
-    rows += [[InlineKeyboardButton(text=banner, callback_data="media_banner")],
-             [InlineKeyboardButton(text=bg, callback_data="media_background")],
-             [InlineKeyboardButton(text="Готово", callback_data="settings_done")]]
+    rows.append([
+        InlineKeyboardButton(text=("✅ " if s["count"] == n else "") + str(n), callback_data=f"count_{n}")
+        for n in (1, 3, 5, 10)
+    ])
+    rows.append([InlineKeyboardButton(text="Готово", callback_data="settings_done")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -250,69 +207,16 @@ def safe_url(url: str) -> str:
     return url.strip()
 
 
-def run_ffmpeg(args, timeout=900, progress_callback=None, total_duration=None):
+def run_ffmpeg(args, timeout=900):
     import subprocess
-    import selectors
-    import tempfile
-    import time
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
+        capture_output=True, text=True, timeout=timeout
+    )
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or "FFmpeg error")[-1800:])
+    return result
 
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
-    track_progress = bool(progress_callback and total_duration and total_duration > 0)
-    if track_progress:
-        command += ["-progress", "pipe:1", "-nostats"]
-
-    # Drain FFmpeg output while it runs. Previously stderr was not read until
-    # stdout closed; a full stderr pipe could block FFmpeg and freeze progress.
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as error_log:
-        process = subprocess.Popen(
-            command + args,
-            stdout=subprocess.PIPE if track_progress else subprocess.DEVNULL,
-            stderr=error_log,
-            text=True,
-            bufsize=1 if track_progress else -1,
-        )
-        try:
-            if track_progress:
-                selector = selectors.DefaultSelector()
-                selector.register(process.stdout, selectors.EVENT_READ)
-                deadline = time.monotonic() + timeout
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command + args, timeout)
-                    events = selector.select(timeout=min(1.0, remaining))
-                    if not events:
-                        if process.poll() is not None:
-                            break
-                        continue
-                    line = process.stdout.readline()
-                    if not line:
-                        if process.poll() is not None:
-                            break
-                        continue
-                    if line.startswith("out_time_ms="):
-                        try:
-                            seconds = int(line.split("=", 1)[1].strip()) / 1_000_000
-                            progress_callback(max(0.0, min(1.0, seconds / total_duration)))
-                        except (ValueError, TypeError):
-                            pass
-                    elif line.startswith("progress=end"):
-                        progress_callback(1.0)
-                selector.close()
-            return_code = process.wait(timeout=max(1, timeout))
-        except Exception:
-            process.kill()
-            process.wait()
-            raise
-        finally:
-            if process.stdout:
-                process.stdout.close()
-
-        error_log.seek(0)
-        stderr = error_log.read()
-        if return_code != 0:
-            raise RuntimeError((stderr or "FFmpeg error")[-1800:])
-        return subprocess.CompletedProcess(command + args, return_code, "", stderr)
 
 def probe_video(path: Path):
     import subprocess
@@ -365,8 +269,8 @@ def probe_video(path: Path):
             ["ffmpeg", "-hide_banner", "-i", str(path)],
             capture_output=True, text=True, timeout=60
         )
-        diagnostic = (fallback.stderr or "") + "\n" + (fallback.stdout or "")
-        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", diagnostic)
+        diagnostic = (fallback.stderr or "") + "\\n" + (fallback.stdout or "")
+        match = re.search(r"Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)", diagnostic)
         if match:
             hours, minutes, seconds = match.groups()
             duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
@@ -484,7 +388,7 @@ def download_twitch_url(url: str, output_dir: Path, mode: str) -> Path:
     template = str(output_dir / "source.%(ext)s")
     opts = {
         "outtmpl": template,
-        "format": "bestvideo[height<=480]+bestaudio/best[height<=480]",
+        "format": "best[height<=480]/best",
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
@@ -651,7 +555,7 @@ def fallback_choose_clips(duration: float, transcript, observations, count: int)
     if duration < MIN_CLIP_SECONDS:
         return []
 
-    window_len = min(MAX_CLIP_SECONDS, max(float(MIN_CLIP_SECONDS), 90.0))
+    window_len = min(MAX_CLIP_SECONDS, max(30.0, MIN_CLIP_SECONDS))
     window_len = min(window_len, duration)
     anchors = []
 
@@ -765,7 +669,7 @@ def choose_clips(duration: float, transcript, observations, count: int):
 start (секунды), end (секунды), score (целое 1..100), reason (краткая причина),
 title (короткое название).
 Правила:
-- Длительность каждого клипа строго от 60 до 120 секунд (1–2 минуты); если источник позволяет, предпочитай 90–110 секунд.
+- Длительность клипа от 12 до 60 секунд.
 - Все таймкоды должны находиться внутри видео.
 - Выбирай наиболее содержательные фрагменты, но не требуй, чтобы момент был сенсационным.
 - Не перекрывай клипы. Если видео короткое, верни один лучший фрагмент.
@@ -773,8 +677,8 @@ title (короткое название).
 """
     prompt += (
         "\n\nФормат ответа: "
-        '{"clips":[{"start":0,"end":90,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
-        'Если видео короче 60 секунд, верни {"clips":[]}.'
+        '{"clips":[{"start":0,"end":20,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
+        'Если видео короче 12 секунд, верни {"clips":[]}.'
     )
 
     result = None
@@ -830,24 +734,12 @@ title (короткое название).
     cleaned = []
     for item in clips:
         try:
-            start = max(0.0, min(duration, float(item["start"])))
-            end = max(start, min(duration, float(item["end"])))
-            if duration < MIN_CLIP_SECONDS:
+            start = max(0.0, float(item["start"]))
+            end = min(duration, float(item["end"]))
+            if end - start < MIN_CLIP_SECONDS:
                 continue
-            # Prefer a lively 90-second excerpt when the source permits it.
-            # Hard limits remain 60–120 seconds for compatibility with the bot.
-            desired_min = 90.0 if duration >= 90.0 else float(MIN_CLIP_SECONDS)
-            if end - start < desired_min:
-                center = (start + end) / 2.0
-                start = max(0.0, center - desired_min / 2.0)
-                end = min(duration, start + desired_min)
-                start = max(0.0, end - desired_min)
-            if end - start > MAX_CLIP_SECONDS:
-                center = (start + end) / 2.0
-                start = max(0.0, center - MAX_CLIP_SECONDS / 2.0)
-                end = min(duration, start + MAX_CLIP_SECONDS)
-                start = max(0.0, end - MAX_CLIP_SECONDS)
-            if MIN_CLIP_SECONDS <= end - start <= MAX_CLIP_SECONDS:
+            end = min(end, start + MAX_CLIP_SECONDS)
+            if end - start >= MIN_CLIP_SECONDS:
                 cleaned.append({
                     "start": start, "end": end,
                     "score": max(1, min(100, int(item.get("score", 50)))),
@@ -873,161 +765,67 @@ title (короткое название).
 
 
 def make_srt(transcript, start: float, end: float, path: Path):
-    """Write ASS subtitles positioned in the lower panel, with important words in red."""
     def stamp(seconds):
-        cs = int(max(0, seconds) * 100)
-        h, rem = divmod(cs, 360000)
-        m, rem = divmod(rem, 6000)
-        s, centi = divmod(rem, 100)
-        return f"{h}:{m:02}:{s:02}.{centi:02}"
-
-    important = {"ВАЖНО", "СРОЧНО", "НИКОГДА", "ВСЕГДА", "СЕКРЕТ",
-                 "ОШИБКА", "БЕСПЛАТНО", "ПОЧЕМУ", "ТОП"}
-    rows = [
-        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920",
-        "WrapStyle: 2", "ScaledBorderAndShadow: yes", "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Default,DejaVu Sans,58,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,5,50,50,0,1",
-        "", "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
-    ]
-    for seg in transcript or []:
-        try:
-            a, b = float(seg["start"]), float(seg["end"])
-        except (KeyError, TypeError, ValueError):
-            continue
+        ms = int(max(0, seconds) * 1000)
+        h, rem = divmod(ms, 3600000)
+        m, rem = divmod(rem, 60000)
+        s, milli = divmod(rem, 1000)
+        return f"{h:02}:{m:02}:{s:02},{milli:03}"
+    rows = []
+    idx = 1
+    for seg in transcript:
+        a, b = float(seg["start"]), float(seg["end"])
         if b <= start or a >= end:
             continue
         text = re.sub(r"\s+", " ", str(seg.get("text", ""))).strip()
         if not text:
             continue
-        words = []
-        for word in text.split():
-            clean = re.sub(r"[^А-ЯЁA-Z]", "", word.upper())
-            escaped = word.replace("{", "\\{").replace("}", "\\}")
-            if clean in important:
-                words.append("{\\c&H000000FF&}" + escaped + "{\\c&H00FFFFFF&}")
-            else:
-                words.append(escaped)
-        # Keep each subtitle cue compact; ASS wraps naturally at two lines.
-        caption = " ".join(words)
-        if len(caption) > 110:
-            caption = caption[:107].rsplit(" ", 1)[0] + "…"
-        cue_start = max(0.0, a - start)
-        cue_end = max(cue_start + 0.05, min(end - start, b - start))
-        rows.append(f"Dialogue: 0,{stamp(cue_start)},{stamp(cue_end)},Default,,0,0,0,,{{\\pos(540,1440)}}{caption}")
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        rows.append(f"{idx}\n{stamp(max(0, a-start))} --> {stamp(min(end-start, b-start))}\n{text}\n")
+        idx += 1
+    path.write_text("\n".join(rows), encoding="utf-8")
 
 
-def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool, banner: Path = None, lower_bg: Path = None, progress_callback=None):
+def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, subtitles: bool):
+    """Render a vertical 9:16 short while keeping the complete source frame visible."""
     target = out_dir / f"clip_{index:02}.mp4"
-    start, end = float(clip["start"]), float(clip["end"]); duration = end-start
-    # Keep input options attached to their inputs; -t is an OUTPUT limit and
-    # must be placed after every -i. This is especially important with a
-    # looped lower-background video, otherwise FFmpeg may keep rendering too long.
-    args = ["-ss", f"{start:.3f}", "-i", str(video)]
-    has_bg = bool(lower_bg and lower_bg.exists()); has_banner = bool(banner and banner.exists())
-    if has_bg: args += ["-stream_loop", "-1", "-i", str(lower_bg)]
-    banner_input = 2 if has_bg else 1
-    if has_banner: args += ["-i", str(banner)]
-    # Render in vertical 1080×1920 at 30 fps as requested.
-    graph = "[0:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960[top];"
-    if has_bg:
-        graph += f"[1:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
-    else:
-        # Use a solid black lower panel instead of generating a blurred copy.
-        # This avoids an extra video scaling/blur branch and reduces CPU load.
-        graph += "color=c=black:s=1080x960:r=30:d=3600[bottom];"
-    graph += "[top][bottom]vstack=inputs=2[base];"
-    if subtitles:
-        srt=out_dir/f"clip_{index:02}.ass"; make_srt(transcript,start,end,srt)
-        if srt.stat().st_size:
-            escaped = str(srt.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-            # Place captions around the vertical center of the LOWER panel (y=960..1920),
-            # leaving the main footage in the upper panel unobstructed.
-            graph += f"[base]subtitles=filename='{escaped}':force_style='FontSize=58,Outline=4,Shadow=1,Alignment=5,MarginV=0'[captioned];"
-        else: graph += "[base]null[captioned];"
-    else: graph += "[base]null[captioned];"
-    if has_banner:
-        # The source Twitch VOD can be hours long, while each exported highlight
-        # is short. Schedule the banner relative to THIS clip, not the VOD timeline.
-        # It appears halfway through the resulting clip and stays visible to its end.
-        # Play the uploaded green-screen banner once, starting 30 seconds before
-        # the end: a 60s clip starts it at 0:30, a 120s clip at 1:30.
-        banner_start = max(0.0, duration - 30.0)
-        graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:1920:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})':eof_action=pass[vout]"
-    else: graph += "[captioned]null[vout]"
-    args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","veryfast","-b:v","1800k","-maxrate","2000k","-bufsize","4000k","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","96k","-ac","2","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
-    run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
-    source_has_audio=probe_video(video)[1]; output_has_audio=probe_video(target)[1]
-    qc_video_output(target, duration, source_has_audio, banner=has_banner)
-    if source_has_audio and not output_has_audio:
-        target.unlink(missing_ok=True); raise RuntimeError("Не удалось сохранить звуковую дорожку в клипе.")
-    return target
+    start, end = clip["start"], clip["end"]
+    args = ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{end-start:.3f}"]
 
-
-def make_telegram_upload_safe(path: Path):
-    """Compress clips if needed to fit Telegram's cloud Bot API upload limit."""
-    if not path.exists() or path.stat().st_size == 0:
-        raise RuntimeError("Готовый клип пустой — отправлять нечего.")
-    if path.stat().st_size <= TELEGRAM_UPLOAD_LIMIT_BYTES:
-        return path
-    compact = path.with_name(path.stem + "_telegram.mp4")
-    try:
-        run_ffmpeg([
-            "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast",
-            "-b:v", "1300k", "-maxrate", "1500k", "-bufsize", "3000k",
-            "-threads", "2", "-pix_fmt", "yuv420p", "-r", "30",
-            "-c:a", "aac", "-b:a", "80k", "-ac", "2",
-            "-movflags", "+faststart", str(compact)
-        ], timeout=900)
-        if not compact.exists() or compact.stat().st_size == 0:
-            raise RuntimeError("FFmpeg не создал сжатую копию клипа.")
-        if compact.stat().st_size > TELEGRAM_UPLOAD_LIMIT_BYTES:
-            raise RuntimeError(
-                f"Клип всё ещё слишком большой для Telegram: {compact.stat().st_size / 1024 / 1024:.1f} МБ."
-            )
-        compact.replace(path)
-        return path
-    finally:
-        compact.unlink(missing_ok=True)
-
-
-def qc_video_output(path: Path, expected_duration: float, source_has_audio: bool, banner: bool = False):
-    """Lightweight post-render QC: dimensions, duration, frame rate and audio presence."""
-    import subprocess
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "format=duration:stream=codec_type,width,height,avg_frame_rate",
-         "-of", "json", str(path)],
-        capture_output=True, text=True, timeout=60
+    # Keep the source image fully visible, but reserve blurred padding at
+    # the top and bottom. Subtitles are burned into the blurred background
+    # BEFORE the foreground video is overlaid, so they never cover the footage.
+    # A 720x1080 foreground leaves a caption area even for portrait sources.
+    graph = (
+        "[0:v]fps=30,split=2[bg0][fg];"
+        "[bg0]scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,boxblur=10:4[bgbase];"
     )
-    if probe.returncode != 0:
-        raise RuntimeError("QC: не удалось проверить готовый клип через ffprobe.")
-    try:
-        data = json.loads(probe.stdout or "{}")
-        streams = data.get("streams", [])
-        video_stream = next(x for x in streams if x.get("codec_type") == "video")
-        actual_duration = float((data.get("format") or {}).get("duration") or 0)
-        fps_text = str(video_stream.get("avg_frame_rate", "0/1"))
-        numerator, denominator = fps_text.split("/", 1)
-        fps = float(numerator) / max(float(denominator), 1.0)
-    except (ValueError, TypeError, StopIteration, json.JSONDecodeError):
-        raise RuntimeError("QC: готовый клип имеет некорректные или неполные метаданные.") from None
-    if (int(video_stream.get("width", 0)), int(video_stream.get("height", 0))) != (1080, 1920):
-        raise RuntimeError("QC: итоговое разрешение отличается от 1080×1920.")
-    if not (MIN_CLIP_SECONDS <= actual_duration <= MAX_CLIP_SECONDS + 1):
-        raise RuntimeError(f"QC: длительность клипа {actual_duration:.1f} сек. вне диапазона 60–120 сек.")
-    if abs(fps - 30) > 0.2:
-        raise RuntimeError(f"QC: частота кадров {fps:.2f} FPS вместо 30 FPS.")
-    if source_has_audio and not any(x.get("codec_type") == "audio" for x in streams):
-        raise RuntimeError("QC: в исходном видео был звук, но в готовом клипе аудиодорожка отсутствует.")
-    if banner and not (path.exists() and path.stat().st_size > 0):
-        raise RuntimeError("QC: включён баннер, но итоговый файл пуст.")
+    if subtitles:
+        srt = out_dir / f"clip_{index:02}.srt"
+        make_srt(transcript, start, end, srt)
+        if srt.stat().st_size:
+            escaped = str(srt).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+            graph += (
+                f"[bgbase]subtitles='{escaped}':"
+                "force_style='FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=15'[bg];"
+            )
+        else:
+            graph += "[bgbase]null[bg];"
+    else:
+        graph += "[bgbase]null[bg];"
+
+    graph += (
+        "[fg]scale=720:1080:force_original_aspect_ratio=decrease[fgscaled];"
+        "[bg][fgscaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
+    )
+
+    args += ["-filter_complex", graph, "-map", "[vout]", "-map", "0:a?",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+             "-threads", "2", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "96k",
+             "-movflags", "+faststart", str(target)]
+    run_ffmpeg(args, timeout=900)
+    return target
 
 
 async def process_video(message: Message, source: Path, workdir: Path, user_id: int):
@@ -1062,65 +860,24 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
             )
             return
         status = await message.answer(
-            f"✂️ Нашёл {len(clips)} моментов. Собираю клипы 1080×1920…"
+            f"✂️ Нашёл {len(clips)} моментов. Начинаю ускоренную нарезку в 720p…"
         )
         for idx, clip in enumerate(clips, 1):
-            clip_start, clip_end = float(clip["start"]), float(clip["end"])
-            clip_duration = max(0.1, clip_end - clip_start)
-            last_update = {"percent": -1, "time": 0.0}
-
-            async def update_render_progress(fraction):
-                percent = min(99, max(0, int(fraction * 100)))
-                now = asyncio.get_running_loop().time()
-                if percent < 100 and percent - last_update["percent"] < 5 and now - last_update["time"] < 4:
-                    return
-                last_update["percent"] = percent
-                last_update["time"] = now
-                await status.edit_text(
-                    f"🎬 Клип {idx}/{len(clips)} — примерно {percent}% готово\\n"
-                    f"⏱ Фрагмент: {int(clip_start//60):02}:{int(clip_start%60):02} — "
-                    f"{int(clip_end//60):02}:{int(clip_end%60):02}\\n"
-                    "Формат 1080×1920, 9:16."
-                )
-
-            loop = asyncio.get_running_loop()
-            def progress_from_thread(fraction):
-                loop.call_soon_threadsafe(
-                    lambda: asyncio.create_task(update_render_progress(fraction))
-                )
-
-            await status.edit_text(f"🎬 Начинаю монтаж клипа {idx}/{len(clips)} — 0%")
-            media_dir = user_media_dir(user_id)
-            banner = media_dir / "banner.mp4"; lower_bg = media_dir / "background.mp4"
-            target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"],
-                                             banner if banner.exists() else None,
-                                             lower_bg if lower_bg.exists() else None,
-                                             progress_from_thread)
-            await asyncio.to_thread(make_telegram_upload_safe, target)
+            await status.edit_text(
+                f"🎬 Обрабатываю клип {idx}/{len(clips)} "
+                f"({int(clip['start']//60):02}:{int(clip['start']%60):02} — "
+                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}). "
+                "Ускоренный режим 720p."
+            )
+            target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"])
             caption = (
-                f"🎬 <b>{str(clip.get('title', 'Интересный момент'))[:120]}</b>\n"
-                f"⭐ Интересность: <b>{int(clip.get('score', 0))}/100</b>\n"
+                f"🎬 <b>{clip['title']}</b>\n"
+                f"⭐ Интересность: <b>{clip['score']}/100</b>\n"
                 f"⏱ {int(clip['start']//60):02}:{int(clip['start']%60):02} — "
                 f"{int(clip['end']//60):02}:{int(clip['end']%60):02}\n"
-                f"💡 {str(clip.get('reason', ''))[:350]}"
+                f"💡 {clip['reason']}"
             )
-            try:
-                await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
-            except Exception as video_error:
-                log.exception("Telegram video upload failed; trying document upload: %s", video_error)
-                try:
-                    await message.answer_document(
-                        FSInputFile(target),
-                        caption=f"🎬 Клип {idx}/{len(clips)}. Видео отправлено как файл."
-                    )
-                except Exception as document_error:
-                    log.exception("Telegram document upload also failed: %s", document_error)
-                    await message.answer(
-                        f"⚠️ Клип {idx} создан, но Telegram не смог его принять "
-                        f"({target.stat().st_size / 1024 / 1024:.1f} МБ).\n"
-                        f"Видео: {str(video_error)[:250]}\nФайл: {str(document_error)[:250]}"
-                    )
-                    return
+            await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
             await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
         await asyncio.to_thread(record_completed_video, user_id, len(clips))
         await message.answer("✅ Готово! Оценка интересности — ориентир ИИ, а не гарантия просмотров.")
@@ -1214,7 +971,7 @@ async def start(message: Message):
 
 
 
-@dp.message(F.text.regexp(r"(?i)^админ панель$"))
+@dp.message(F.text)
 async def admin_panel_text(message: Message):
     if (message.text or "").strip().casefold() != "админ панель":
         return
@@ -1310,29 +1067,8 @@ async def admin_ban_callback(callback: CallbackQuery):
         banned = 0 if row["banned"] else 1
         conn.execute("UPDATE users SET banned=? WHERE user_id=?", (banned, target_id))
     await callback.answer("Пользователь заблокирован." if banned else "Пользователь разблокирован.")
-    # CallbackQuery.data is immutable in aiogram; render the updated page directly.
-    size = 8
-    with db_connect() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        rows = [dict(x) for x in conn.execute(
-            "SELECT user_id, username, first_name, videos_processed, clips_made, banned FROM users "
-            "ORDER BY first_seen DESC LIMIT ? OFFSET ?", (size, page * size)).fetchall()]
-    lines = [f"👥 <b>Пользователи</b> — {total}"]
-    buttons = []
-    for row in rows:
-        name = "@" + row["username"] if row["username"] else (row["first_name"] or "Без имени")
-        lines.append(f"{'🚫' if row['banned'] else '✅'} <b>{name}</b>\\nID: <code>{row['user_id']}</code> · видео: {row['videos_processed']} · клипы: {row['clips_made']}")
-        label = ("🔓 Разблокировать " if row["banned"] else "🚫 Заблокировать ") + name[:16]
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"admin_ban_{row['user_id']}_{page}")])
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"admin_users_{page-1}"))
-    if (page + 1) * size < total:
-        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"admin_users_{page+1}"))
-    if nav:
-        buttons.append(nav)
-    buttons.append([InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_panel")])
-    await callback.message.edit_text("\\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    callback.data = f"admin_users_{page}"
+    await admin_users_callback(callback)
 
 
 @dp.callback_query(F.data == "start_cut")
@@ -1343,50 +1079,6 @@ async def start_cut_callback(callback: CallbackQuery):
         "Затем выберешь первый час, средний час или всю запись."
     )
     await callback.answer()
-
-@dp.callback_query(F.data.in_({"media_banner", "media_background"}))
-async def choose_media_upload(callback: CallbackQuery):
-    pending_media_upload[callback.from_user.id] = "banner" if callback.data == "media_banner" else "background"
-    prompt = ("Отправь видео с ровным зелёным фоном для баннера." if callback.data == "media_banner"
-              else "Отправь видео для нижней половины клипов.")
-    await callback.message.answer(prompt)
-    await callback.answer()
-
-
-@dp.message(F.video)
-async def save_settings_video(message: Message):
-    mode = pending_media_upload.get(message.from_user.id)
-    if mode:
-        await save_user_media(message, message.video.file_id, mode)
-    else:
-        raise SkipHandler
-
-
-@dp.message(F.document)
-async def save_settings_document(message: Message):
-    mode = pending_media_upload.get(message.from_user.id)
-    if not mode:
-        raise SkipHandler
-    doc=message.document
-    if not ((doc.mime_type or "").startswith("video/") or (doc.file_name or "").lower().endswith((".mp4",".mov",".mkv",".webm"))):
-        await message.answer("Нужен видеофайл."); return
-    await save_user_media(message, doc.file_id, mode)
-
-
-async def save_user_media(message: Message, file_id: str, mode: str):
-    user_id=message.from_user.id; folder=user_media_dir(user_id)
-    target=folder/("banner.mp4" if mode=="banner" else "background.mp4")
-    temp=folder/f"upload_{uuid.uuid4().hex}.mp4"; normalized=folder/f"normalized_{uuid.uuid4().hex}.mp4"
-    try:
-        tg=await bot.get_file(file_id); await bot.download_file(tg.file_path,destination=temp)
-        await asyncio.to_thread(run_ffmpeg,["-i",str(temp),"-an","-vf","fps=30","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-movflags","+faststart",str(normalized)],300)
-        normalized.replace(target)
-        await message.answer("✅ Видео сохранено.",reply_markup=settings_keyboard(user_id))
-    except Exception as e:
-        log.exception("Media upload failed"); await message.answer("Не удалось сохранить видео: "+str(e)[-350:])
-    finally:
-        temp.unlink(missing_ok=True); normalized.unlink(missing_ok=True); pending_media_upload.pop(user_id,None)
-
 
 @dp.callback_query(F.data == "settings")
 async def settings_callback(callback: CallbackQuery):
@@ -1426,7 +1118,7 @@ async def help_callback(callback: CallbackQuery):
         "1. Отправь видео как файл или пришли публичную ссылку.\n"
         "2. В настройках выбери субтитры и количество клипов.\n"
         "3. Дождись анализа — бот отправит выбранные фрагменты с оценкой 1–100.\n\n"
-        f"Длительность итогового клипа: 60–120 секунд; ограничение исходной записи: до {MAX_VIDEO_MINUTES} минут и {MAX_DOWNLOAD_MB} МБ для ссылок. "
+        f"Ограничения текущей версии: до {MAX_VIDEO_MINUTES} минут и {MAX_DOWNLOAD_MB} МБ для ссылок. "
         "Лимит Telegram на скачивание файлов ботом также действует."
     )
     await callback.answer()
