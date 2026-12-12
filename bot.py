@@ -763,7 +763,7 @@ def choose_clips(duration: float, transcript, observations, count: int):
 start (секунды), end (секунды), score (целое 1..100), reason (краткая причина),
 title (короткое название).
 Правила:
-- Длительность каждого клипа строго от 60 до 120 секунд (1–2 минуты).
+- Длительность каждого клипа строго от 60 до 120 секунд (1–2 минуты); если источник позволяет, предпочитай 90–110 секунд.
 - Все таймкоды должны находиться внутри видео.
 - Выбирай наиболее содержательные фрагменты, но не требуй, чтобы момент был сенсационным.
 - Не перекрывай клипы. Если видео короткое, верни один лучший фрагмент.
@@ -832,13 +832,14 @@ title (короткое название).
             end = max(start, min(duration, float(item["end"])))
             if duration < MIN_CLIP_SECONDS:
                 continue
-            # Normalize each AI suggestion to 1–3 minutes, expanding short
-            # suggestions around their midpoint while staying inside the source.
-            if end - start < MIN_CLIP_SECONDS:
+            # Prefer a lively 90-second excerpt when the source permits it.
+            # Hard limits remain 60–120 seconds for compatibility with the bot.
+            desired_min = 90.0 if duration >= 90.0 else float(MIN_CLIP_SECONDS)
+            if end - start < desired_min:
                 center = (start + end) / 2.0
-                start = max(0.0, center - MIN_CLIP_SECONDS / 2.0)
-                end = min(duration, start + MIN_CLIP_SECONDS)
-                start = max(0.0, end - MIN_CLIP_SECONDS)
+                start = max(0.0, center - desired_min / 2.0)
+                end = min(duration, start + desired_min)
+                start = max(0.0, end - desired_min)
             if end - start > MAX_CLIP_SECONDS:
                 center = (start + end) / 2.0
                 start = max(0.0, center - MAX_CLIP_SECONDS / 2.0)
@@ -896,7 +897,7 @@ def make_srt(transcript, start: float, end: float, path: Path):
             continue
         if b <= start or a >= end:
             continue
-        text = re.sub(r"\\s+", " ", str(seg.get("text", ""))).strip()
+        text = re.sub(r"\s+", " ", str(seg.get("text", ""))).strip()
         if not text:
             continue
         words = []
@@ -946,14 +947,17 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
             escaped = str(srt.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
             # Place captions around the vertical center of the LOWER panel (y=960..1920),
             # leaving the main footage in the upper panel unobstructed.
-            graph += f"[base]subtitles=filename='{escaped}':force_style='FontSize=30,Outline=3,Shadow=1,Alignment=2,MarginV=430'[captioned];"
+            graph += f"[base]subtitles=filename='{escaped}':force_style='FontSize=58,Outline=4,Shadow=1,Alignment=5,MarginV=0'[captioned];"
         else: graph += "[base]null[captioned];"
     else: graph += "[base]null[captioned];"
     if has_banner:
         # The source Twitch VOD can be hours long, while each exported highlight
         # is short. Schedule the banner relative to THIS clip, not the VOD timeline.
         # It appears halfway through the resulting clip and stays visible to its end.
-        graph += f"[{banner_input}:v]fps=30,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='between(t,30,35)+between(t,90,95)'[vout]"
+        # Play the uploaded green-screen banner once, starting 30 seconds before
+        # the end: a 60s clip starts it at 0:30, a 120s clip at 1:30.
+        banner_start = max(0.0, duration - 30.0)
+        graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})'[vout]"
     else: graph += "[captioned]null[vout]"
     args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
