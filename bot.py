@@ -54,6 +54,7 @@ STATS_DB_PATH = Path(os.getenv("STATS_DB_PATH", str(DATA_DIR / "users.sqlite3"))
 MAX_CLIPS = 10
 MIN_CLIP_SECONDS = 60
 MAX_CLIP_SECONDS = 120
+TELEGRAM_UPLOAD_LIMIT_BYTES = 48 * 1024 * 1024  # margin below Telegram's 50 MB Bot API limit
 SAMPLE_INTERVAL = 8
 
 if not BOT_TOKEN or not GROQ_API_KEY:
@@ -959,13 +960,41 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         banner_start = max(0.0, duration - 30.0)
         graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:1920:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})':eof_action=pass[vout]"
     else: graph += "[captioned]null[vout]"
-    args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
+    args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","veryfast","-b:v","1800k","-maxrate","2000k","-bufsize","4000k","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","96k","-ac","2","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
     source_has_audio=probe_video(video)[1]; output_has_audio=probe_video(target)[1]
     qc_video_output(target, duration, source_has_audio, banner=has_banner)
     if source_has_audio and not output_has_audio:
         target.unlink(missing_ok=True); raise RuntimeError("Не удалось сохранить звуковую дорожку в клипе.")
     return target
+
+
+def make_telegram_upload_safe(path: Path):
+    """Compress clips if needed to fit Telegram's cloud Bot API upload limit."""
+    if not path.exists() or path.stat().st_size == 0:
+        raise RuntimeError("Готовый клип пустой — отправлять нечего.")
+    if path.stat().st_size <= TELEGRAM_UPLOAD_LIMIT_BYTES:
+        return path
+    compact = path.with_name(path.stem + "_telegram.mp4")
+    try:
+        run_ffmpeg([
+            "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-b:v", "1300k", "-maxrate", "1500k", "-bufsize", "3000k",
+            "-threads", "2", "-pix_fmt", "yuv420p", "-r", "30",
+            "-c:a", "aac", "-b:a", "80k", "-ac", "2",
+            "-movflags", "+faststart", str(compact)
+        ], timeout=900)
+        if not compact.exists() or compact.stat().st_size == 0:
+            raise RuntimeError("FFmpeg не создал сжатую копию клипа.")
+        if compact.stat().st_size > TELEGRAM_UPLOAD_LIMIT_BYTES:
+            raise RuntimeError(
+                f"Клип всё ещё слишком большой для Telegram: {compact.stat().st_size / 1024 / 1024:.1f} МБ."
+            )
+        compact.replace(path)
+        return path
+    finally:
+        compact.unlink(missing_ok=True)
 
 
 def qc_video_output(path: Path, expected_duration: float, source_has_audio: bool, banner: bool = False):
@@ -1067,14 +1096,24 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
                                              banner if banner.exists() else None,
                                              lower_bg if lower_bg.exists() else None,
                                              progress_from_thread)
+            await asyncio.to_thread(make_telegram_upload_safe, target)
             caption = (
-                f"🎬 <b>{clip['title']}</b>\n"
-                f"⭐ Интересность: <b>{clip['score']}/100</b>\n"
+                f"🎬 <b>{str(clip.get('title', 'Интересный момент'))[:120]}</b>\\n"
+                f"⭐ Интересность: <b>{int(clip.get('score', 0))}/100</b>\\n"
                 f"⏱ {int(clip['start']//60):02}:{int(clip['start']%60):02} — "
-                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}\n"
-                f"💡 {clip['reason']}"
+                f"{int(clip['end']//60):02}:{int(clip['end']%60):02}\\n"
+                f"💡 {str(clip.get('reason', ''))[:350]}"
             )
-            await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
+            try:
+                await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
+            except Exception as upload_error:
+                log.exception("Telegram clip upload failed: %s", upload_error)
+                await message.answer(
+                    f"⚠️ Клип {idx} создан, но Telegram не принял файл "
+                    f"({target.stat().st_size / 1024 / 1024:.1f} МБ).\\n"
+                    f"Ошибка отправки: {str(upload_error)[:500]}"
+                )
+                return
             await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
         await asyncio.to_thread(record_completed_video, user_id, len(clips))
         await message.answer("✅ Готово! Оценка интересности — ориентир ИИ, а не гарантия просмотров.")
