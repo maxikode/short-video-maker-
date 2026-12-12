@@ -336,8 +336,8 @@ def probe_video(path: Path):
             ["ffmpeg", "-hide_banner", "-i", str(path)],
             capture_output=True, text=True, timeout=60
         )
-        diagnostic = (fallback.stderr or "") + "\\n" + (fallback.stdout or "")
-        match = re.search(r"Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)", diagnostic)
+        diagnostic = (fallback.stderr or "") + "\n" + (fallback.stdout or "")
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", diagnostic)
         if match:
             hours, minutes, seconds = match.groups()
             duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
