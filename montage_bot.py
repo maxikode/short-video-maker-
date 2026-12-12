@@ -12,7 +12,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.exceptions import TelegramBadRequest
 
 TOKEN = os.getenv("BOT_TOKEN")
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "190"))
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
