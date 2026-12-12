@@ -894,8 +894,9 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     if has_bg:
         graph += f"[1:v]fps=24,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=1080:960,trim=duration={duration:.3f},setpts=PTS-STARTPTS[bottom];"
     else:
-        # Blur a quarter-resolution copy, then upscale it.
-        graph += "[0:v]fps=24,scale=270:240:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=270:240,boxblur=4:1,scale=1080:960:flags=fast_bilinear[bottom];"
+        # Use a solid black lower panel instead of generating a blurred copy.
+        # This avoids an extra video scaling/blur branch and reduces CPU load.
+        graph += "color=c=black:s=1080x960:r=24:d=3600[bottom];"
     graph += "[top][bottom]vstack=inputs=2[base];"
     if subtitles:
         srt=out_dir/f"clip_{index:02}.srt"; make_srt(transcript,start,end,srt)
