@@ -13,6 +13,7 @@ import ipaddress
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from aiogram import BaseMiddleware
+from aiogram.dispatcher.event.bases import SkipHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -957,7 +958,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
         # Play the uploaded green-screen banner once, starting 30 seconds before
         # the end: a 60s clip starts it at 0:30, a 120s clip at 1:30.
         banner_start = max(0.0, duration - 30.0)
-        graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:960:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})'[vout]"
+        graph += f"[{banner_input}:v]fps=30,setpts=PTS-STARTPTS+{banner_start:.3f}/TB,scale=1080:1920:flags=fast_bilinear:force_original_aspect_ratio=decrease,format=rgba,colorkey=0x00FF00:0.22:0.12[key];[captioned][key]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{banner_start:.3f})'[vout]"
     else: graph += "[captioned]null[vout]"
     args += ["-t", f"{duration:.3f}", "-filter_complex",graph,"-map","[vout]","-map","0:a?","-c:v","libx264","-preset","ultrafast","-crf","21","-threads","2","-filter_complex_threads","2","-pix_fmt","yuv420p","-r","30","-c:a","aac","-b:a","128k","-max_muxing_queue_size","2048","-movflags","+faststart",str(target)]
     run_ffmpeg(args, timeout=1200, progress_callback=progress_callback, total_duration=duration)
@@ -1289,13 +1290,17 @@ async def choose_media_upload(callback: CallbackQuery):
 @dp.message(F.video)
 async def save_settings_video(message: Message):
     mode = pending_media_upload.get(message.from_user.id)
-    if mode: await save_user_media(message, message.video.file_id, mode)
+    if mode:
+        await save_user_media(message, message.video.file_id, mode)
+    else:
+        raise SkipHandler
 
 
 @dp.message(F.document)
 async def save_settings_document(message: Message):
     mode = pending_media_upload.get(message.from_user.id)
-    if not mode: return
+    if not mode:
+        raise SkipHandler
     doc=message.document
     if not ((doc.mime_type or "").startswith("video/") or (doc.file_name or "").lower().endswith((".mp4",".mov",".mkv",".webm"))):
         await message.answer("Нужен видеофайл."); return
