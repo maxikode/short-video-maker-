@@ -63,8 +63,9 @@ bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 groq = Groq(api_key=GROQ_API_KEY, timeout=120.0, max_retries=2)
 
-# Settings are kept in memory. On a Render restart defaults are restored.
-# A persistent database can be added later if settings need to survive restarts.
+# Settings are cached in memory and persisted in SQLite. On Render Free the
+# default /tmp database is ephemeral; set STATS_DB_PATH on a persistent disk
+# if settings and admin statistics must survive service restarts.
 user_settings = {}
 active_users = set()
 pending_twitch_downloads = {}
@@ -949,9 +950,7 @@ async def _process_video_unlimited(message: Message, source: Path, workdir: Path
 
 
 async def process_video(message: Message, source: Path, workdir: Path, user_id: int):
-    # Only one CPU/Groq-heavy pipeline runs at a time by default on Render Free.
-    async with JOB_SEMAPHORE:
-        await _process_video_unlimited(message, source, workdir, user_id)
+    await _process_video_unlimited(message, source, workdir, user_id)
 
 
 async def accept_source(message: Message, user_id: int, source_path: Path):
@@ -962,7 +961,9 @@ async def accept_source(message: Message, user_id: int, source_path: Path):
     active_users.add(user_id)
     workdir = source_path.parent
     try:
-        await process_video(message, source_path, workdir, user_id)
+        await message.answer("⏳ Видео принято. Ожидаю свободный слот обработки…")
+        async with JOB_SEMAPHORE:
+            await process_video(message, source_path, workdir, user_id)
     except Exception as e:
         log.exception("Video processing failed")
         text = str(e)
@@ -1011,10 +1012,12 @@ async def twitch_download_choice(callback: CallbackQuery):
                 "и потребовать значительный объём памяти. Если эфир ещё идёт, загрузка может "
                 "продолжаться до его завершения. После загрузки сразу начну нарезку."
             )
-        await callback.message.edit_text(status_text)
-        source = await asyncio.to_thread(download_twitch_url, url, workdir, mode)
-        await callback.message.answer("✅ Загрузка завершена. ✂️ Сразу начинаю анализ и нарезку…")
-        await process_video(callback.message, source, workdir, user_id)
+        await callback.message.edit_text("⏳ Запись поставлена в очередь. Начну загрузку, когда освободится обработчик.")
+        async with JOB_SEMAPHORE:
+            await callback.message.edit_text(status_text)
+            source = await asyncio.to_thread(download_twitch_url, url, workdir, mode)
+            await callback.message.answer("✅ Загрузка завершена. ✂️ Сразу начинаю анализ и нарезку…")
+            await process_video(callback.message, source, workdir, user_id)
     except Exception as e:
         log.exception("Twitch download/processing failed")
         error_text = str(e)
@@ -1272,9 +1275,11 @@ async def text_message(message: Message):
     workdir = Path(tempfile.mkdtemp(prefix="svm_", dir=DATA_DIR))
     active_users.add(user_id)
     try:
-        await message.answer("⬇️ Скачиваю видео по ссылке…")
-        source = await asyncio.to_thread(download_url, text, workdir)
-        await process_video(message, source, workdir, user_id)
+        await message.answer("⏳ Ссылка получена. Ожидаю свободный слот обработки…")
+        async with JOB_SEMAPHORE:
+            await message.answer("⬇️ Скачиваю видео по ссылке…")
+            source = await asyncio.to_thread(download_url, text, workdir)
+            await process_video(message, source, workdir, user_id)
     except Exception as e:
         log.exception("URL processing failed")
         await message.answer("❌ Не удалось обработать ссылку.\n" + html.escape(str(e)[-900:]))
