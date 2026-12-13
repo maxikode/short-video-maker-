@@ -4,8 +4,9 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile.montage
     plan: free
+    healthCheckPath: /health
     envVars:
       - key: BOT_TOKEN
         sync: false
       - key: MAX_UPLOAD_MB
-        value: "190"
+        value: "20"
