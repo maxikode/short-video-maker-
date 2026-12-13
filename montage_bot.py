@@ -116,6 +116,9 @@ async def receive_video(message: Message):
     user_id = message.from_user.id
     state = get_session(user_id)
     key = state.get("awaiting")
+    if state.get("rendering"):
+        await message.answer("⏳ Сейчас идёт монтаж. Дождись его завершения перед заменой файлов.")
+        return
     if key not in UPLOAD_TYPES:
         await message.answer("Сначала выбери, какой файл добавить, с помощью кнопок меню.", reply_markup=menu(user_id))
         return
@@ -238,6 +241,16 @@ def render(main: Path, background: Path, banner: Path, output: Path, progress_ca
             cmd, stdout=subprocess.PIPE, stderr=error_log,
             text=True, bufsize=1
         )
+        timed_out = threading.Event()
+
+        def stop_after_timeout():
+            if process.poll() is None:
+                timed_out.set()
+                process.kill()
+
+        watchdog = threading.Timer(900, stop_after_timeout)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             for line in process.stdout:
                 if time.monotonic() - started > 900:
@@ -257,12 +270,19 @@ def render(main: Path, background: Path, banner: Path, output: Path, progress_ca
                                 progress_callback(percent)
                     except (ValueError, ZeroDivisionError):
                         pass
-            return_code = process.wait(timeout=max(1, 900 - (time.monotonic() - started)))
+            return_code = process.wait()
         except Exception:
             if process.poll() is None:
                 process.kill()
                 process.wait()
             raise
+        finally:
+            watchdog.cancel()
+        if timed_out.is_set():
+            raise TimeoutError(
+                "Монтаж превысил лимит 15 минут и был остановлен. "
+                "Попробуй видео меньшего размера или меньшей длительности."
+            )
         if return_code:
             error_log.seek(0)
             error_text = error_log.read()
