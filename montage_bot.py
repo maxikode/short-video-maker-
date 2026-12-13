@@ -25,6 +25,9 @@ dp = Dispatcher()
 
 # Per-user temporary state. Files are removed after successful rendering or reset.
 sessions: dict[int, dict] = {}
+# Limit CPU-heavy FFmpeg jobs on small Render instances.
+RENDER_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_RENDERS", "1"))))
+UPLOAD_ROOT = Path(tempfile.gettempdir()) / "montage_bot"
 UPLOAD_TYPES = {
     "banner": ("🟩 Баннер", "banner"),
     "background": ("🌄 Фон снизу", "background"),
@@ -311,40 +314,49 @@ async def render_callback(callback: CallbackQuery):
 
     state["rendering"] = True
     await callback.answer()
-    status = await callback.message.answer("⏳ Начинаю монтаж. Время зависит от длительности и размера файлов.")
-    output = Path(tempfile.gettempdir()) / "montage_bot" / str(user_id) / "montage_output.mp4"
+    status = await callback.message.answer("⏳ Монтаж поставлен в очередь. Ожидаю свободный слот…")
+    output = UPLOAD_ROOT / str(user_id) / "montage_output.mp4"
     try:
-        loop = asyncio.get_running_loop()
-        progress_updates = asyncio.Queue()
+        async with RENDER_SEMAPHORE:
+            await status.edit_text("⏳ Начинаю монтаж. Время зависит от длительности и размера файлов.")
+            loop = asyncio.get_running_loop()
+            progress_updates = asyncio.Queue()
 
-        def report_progress(percent: int):
-            loop.call_soon_threadsafe(progress_updates.put_nowait, percent)
+            def report_progress(percent: int):
+                loop.call_soon_threadsafe(progress_updates.put_nowait, percent)
 
-        render_task = asyncio.create_task(asyncio.to_thread(
-            render, Path(files["main"]), Path(files["background"]),
-            Path(files["banner"]), output, report_progress
-        ))
-        last_shown = -1
-        while not render_task.done():
+            render_task = asyncio.create_task(asyncio.to_thread(
+                render, Path(files["main"]), Path(files["background"]),
+                Path(files["banner"]), output, report_progress
+            ))
+            last_shown = -1
+            while not render_task.done():
+                try:
+                    percent = await asyncio.wait_for(progress_updates.get(), timeout=1.5)
+                    if percent != last_shown:
+                        filled = percent // 10
+                        bar = "█" * filled + "░" * (10 - filled)
+                        try:
+                            await status.edit_text(f"🎞 Монтирую видео…\\n[{bar}] {percent}%")
+                            last_shown = percent
+                        except Exception:
+                            # A Telegram edit/network hiccup must not abort FFmpeg.
+                            log.warning("Could not update progress message for user %s", user_id)
+                except asyncio.TimeoutError:
+                    continue
+            await render_task
+            await status.edit_text("📤 Монтаж завершён. Отправляю видео…")
             try:
-                percent = await asyncio.wait_for(progress_updates.get(), timeout=1.5)
-                if percent != last_shown:
-                    filled = percent // 10
-                    bar = "█" * filled + "░" * (10 - filled)
-                    await status.edit_text(f"🎞 Монтирую видео…\\n[{bar}] {percent}%")
-                    last_shown = percent
-            except asyncio.TimeoutError:
-                continue
-        await render_task
-        await status.edit_text("📤 Монтаж завершён. Отправляю видео…")
-        try:
-            await callback.message.answer_video(FSInputFile(output), supports_streaming=True)
-        except TelegramBadRequest:
-            await callback.message.answer_document(FSInputFile(output), caption="Готовое видео")
-        await status.edit_text("✅ Готово! Видео собрано.")
+                await callback.message.answer_video(FSInputFile(output), supports_streaming=True)
+            except TelegramBadRequest:
+                await callback.message.answer_document(FSInputFile(output), caption="Готовое видео")
+            await status.edit_text("✅ Готово! Видео собрано.")
     except Exception as exc:
         log.exception("Montage failed for user %s", user_id)
-        await status.edit_text(f"❌ Не удалось собрать видео: {str(exc)[:900]}")
+        try:
+            await status.edit_text(f"❌ Не удалось собрать видео: {str(exc)[:900]}")
+        except Exception:
+            pass
     finally:
         state["rendering"] = False
         output.unlink(missing_ok=True)
@@ -370,6 +382,10 @@ def start_health_server():
 
 
 async def main():
+    # Sessions are in memory; stale files from a previous process cannot be
+    # referenced safely after restart, so remove this bot's old temp workspace.
+    shutil.rmtree(UPLOAD_ROOT, ignore_errors=True)
+    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
     start_health_server()
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
