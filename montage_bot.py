@@ -196,8 +196,8 @@ def probe_duration(path: Path) -> float:
 def render(main: Path, background: Path, banner: Path, output: Path, progress_callback=None):
     duration = probe_duration(main)
     # The montage bot is intended for short clips, not full-length streams.
-    if duration < 60:
-        raise ValueError("Основное видео должно длиться не менее 1 минуты.")
+    if duration <= 0:
+        raise ValueError("Не удалось определить длительность основного видео.")
     if duration > 180:
         raise ValueError(
             f"Основное видео длится {duration / 60:.1f} мин. "
