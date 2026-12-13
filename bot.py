@@ -891,7 +891,7 @@ def render_clip(video: Path, clip: dict, transcript, out_dir: Path, index: int, 
     return target
 
 
-async def process_video(message: Message, source: Path, workdir: Path, user_id: int):
+async def _process_video_unlimited(message: Message, source: Path, workdir: Path, user_id: int):
     s = settings_for(user_id)
     await message.answer("🔎 Получил видео. Проверяю длительность и анализирую кадры и звук. Это может занять время.")
     try:
@@ -948,10 +948,16 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+async def process_video(message: Message, source: Path, workdir: Path, user_id: int):
+    # Only one CPU/Groq-heavy pipeline runs at a time by default on Render Free.
+    async with JOB_SEMAPHORE:
+        await _process_video_unlimited(message, source, workdir, user_id)
+
+
 async def accept_source(message: Message, user_id: int, source_path: Path):
     if user_id in active_users:
         await message.answer("⏳ Я уже обрабатываю твоё видео. Дождись окончания.")
-        source_path.unlink(missing_ok=True)
+        shutil.rmtree(source_path.parent, ignore_errors=True)
         return
     active_users.add(user_id)
     workdir = source_path.parent
