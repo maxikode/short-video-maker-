@@ -1,16 +1,26 @@
 name: Montage bot checks
+
 on:
   push:
     branches: [montage]
   pull_request:
     branches: [montage]
+
 jobs:
-  compile:
+  tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: python -m py_compile montage_bot.py
-      - run: python -m pip install -r requirements-montage.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-montage.txt pytest
+      - name: Compile bot
+        run: python -m py_compile montage_bot.py
+      - name: Run unit tests
+        env:
+          BOT_TOKEN: "123456:test-token"
+        run: python -m pytest -q tests/test_montage_bot.py
