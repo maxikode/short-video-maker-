@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import html
 import logging
 import os
 import re
@@ -68,6 +69,8 @@ user_settings = {}
 active_users = set()
 pending_twitch_downloads = {}
 awaiting_twitch_link = set()
+# Bound heavy jobs to protect the small CPU/RAM budget on Render Free.
+JOB_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "1"))))
 
 
 def db_connect():
@@ -84,8 +87,15 @@ def init_stats_db():
             first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
             videos_processed INTEGER NOT NULL DEFAULT 0,
             clips_made INTEGER NOT NULL DEFAULT 0,
-            banned INTEGER NOT NULL DEFAULT 0
+            banned INTEGER NOT NULL DEFAULT 0,
+            subtitles INTEGER NOT NULL DEFAULT 1,
+            clip_count INTEGER NOT NULL DEFAULT 3
         )""")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "subtitles" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN subtitles INTEGER NOT NULL DEFAULT 1")
+        if "clip_count" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN clip_count INTEGER NOT NULL DEFAULT 3")
 
 
 def track_user(user):
@@ -142,7 +152,27 @@ def admin_keyboard():
 
 
 def settings_for(user_id: int):
-    return user_settings.setdefault(user_id, {"subtitles": True, "count": 3})
+    if user_id not in user_settings:
+        settings = {"subtitles": True, "count": 3}
+        try:
+            with db_connect() as conn:
+                row = conn.execute(
+                    "SELECT subtitles, clip_count FROM users WHERE user_id=?", (user_id,)
+                ).fetchone()
+            if row:
+                settings = {"subtitles": bool(row["subtitles"]), "count": int(row["clip_count"])}
+        except sqlite3.Error:
+            log.exception("Could not load settings for user %s", user_id)
+        user_settings[user_id] = settings
+    return user_settings[user_id]
+
+
+def save_user_settings(user_id: int, settings: dict):
+    with db_connect() as conn:
+        conn.execute(
+            "UPDATE users SET subtitles=?, clip_count=? WHERE user_id=?",
+            (int(bool(settings["subtitles"])), int(settings["count"]), user_id),
+        )
 
 
 def settings_keyboard(user_id: int):
@@ -187,6 +217,8 @@ def safe_url(url: str) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Пришли обычную публичную ссылку, начинающуюся с https://")
+    if parsed.username or parsed.password:
+        raise ValueError("Ссылки с логином или паролем не поддерживаются.")
     host = parsed.hostname.lower()
     if host in ("localhost",) or host.endswith((".local", ".internal")):
         raise ValueError("Локальные и внутренние адреса не поддерживаются.")
@@ -206,9 +238,6 @@ def safe_url(url: str) -> str:
             raise ValueError("Не удалось определить адрес сайта.")
     except Exception:
         raise
-    # Reject credentials embedded in URLs.
-    if parsed.username or parsed.password:
-        raise ValueError("Ссылки с логином или паролем не поддерживаются.")
     return url.strip()
 
 
@@ -683,12 +712,12 @@ def choose_clips(duration: float, transcript, observations, count: int):
     speech = [
         {"start": round(float(x.get("start", 0)), 1),
          "end": round(float(x.get("end", 0)), 1),
-         "text": re.sub(r"\\s+", " ", str(x.get("text", ""))).strip()[:120]}
+         "text": re.sub(r"\s+", " ", str(x.get("text", ""))).strip()[:120]}
         for x in evenly_sample(transcript, 100)
     ]
     visual = [
         {"time": round(float(x.get("time", 0)), 1),
-         "observation": re.sub(r"\\s+", " ", str(x.get("observation", ""))).strip()[:100]}
+         "observation": re.sub(r"\s+", " ", str(x.get("observation", ""))).strip()[:100]}
         for x in evenly_sample(observations, 50)
     ]
     prompt = f"""
@@ -711,7 +740,7 @@ title (короткое название).
 """
     prompt += (
         "\n\nФормат ответа: "
-        '{"clips":[{"start":0,"end":20,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
+        '{"clips":[{"start":0,"end":120,"score":70,"reason":"Краткая причина","title":"Название"}]}. '
         'Если видео короче 60 секунд, верни {"clips":[]}.'
     )
 
@@ -905,11 +934,11 @@ async def process_video(message: Message, source: Path, workdir: Path, user_id: 
             )
             target = await asyncio.to_thread(render_clip, source, clip, transcript, workdir, idx, s["subtitles"])
             caption = (
-                f"🎬 <b>{clip['title']}</b>\n"
+                f"🎬 <b>{html.escape(str(clip['title']))}</b>\n"
                 f"⭐ Интересность: <b>{clip['score']}/100</b>\n"
                 f"⏱ {int(clip['start']//60):02}:{int(clip['start']%60):02} — "
                 f"{int(clip['end']//60):02}:{int(clip['end']%60):02}\n"
-                f"💡 {clip['reason']}"
+                f"💡 {html.escape(str(clip['reason']))}"
             )
             await message.answer_video(FSInputFile(target), caption=caption, supports_streaming=True)
             await status.edit_text(f"✅ Клип {idx}/{len(clips)} готов и отправлен.")
@@ -933,7 +962,7 @@ async def accept_source(message: Message, user_id: int, source_path: Path):
         text = str(e)
         if len(text) > 900:
             text = text[-900:]
-        await message.answer("❌ Не удалось обработать видео.\n" + text)
+        await message.answer("❌ Не удалось обработать видео.\n" + html.escape(text))
     finally:
         active_users.discard(user_id)
         shutil.rmtree(workdir, ignore_errors=True)
@@ -985,7 +1014,7 @@ async def twitch_download_choice(callback: CallbackQuery):
         error_text = str(e)
         if len(error_text) > 900:
             error_text = error_text[-900:]
-        await callback.message.answer("❌ Не удалось скачать или обработать трансляцию Twitch.\n" + error_text)
+        await callback.message.answer("❌ Не удалось скачать или обработать трансляцию Twitch.\n" + html.escape(error_text))
     finally:
         active_users.discard(user_id)
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1061,7 +1090,7 @@ async def admin_users_callback(callback: CallbackQuery):
     lines = [f"👥 <b>Пользователи</b> — {total}"]
     buttons = []
     for row in rows:
-        name = "@" + row["username"] if row["username"] else (row["first_name"] or "Без имени")
+        name = "@" + html.escape(row["username"]) if row["username"] else html.escape(row["first_name"] or "Без имени")
         lines.append(f"{'🚫' if row['banned'] else '✅'} <b>{name}</b>\nID: <code>{row['user_id']}</code> · видео: {row['videos_processed']} · клипы: {row['clips_made']}")
         label = ("🔓 Разблокировать " if row["banned"] else "🚫 Заблокировать ") + name[:16]
         buttons.append([InlineKeyboardButton(text=label, callback_data=f"admin_ban_{row['user_id']}_{page}")])
@@ -1122,6 +1151,7 @@ async def settings_callback(callback: CallbackQuery):
 async def toggle_sub(callback: CallbackQuery):
     s = settings_for(callback.from_user.id)
     s["subtitles"] = not s["subtitles"]
+    await asyncio.to_thread(save_user_settings, callback.from_user.id, s)
     await callback.message.edit_reply_markup(reply_markup=settings_keyboard(callback.from_user.id))
     await callback.answer("Настройка обновлена")
 
@@ -1133,13 +1163,14 @@ async def set_count(callback: CallbackQuery):
         await callback.answer("Недопустимое количество", show_alert=True)
         return
     settings_for(callback.from_user.id)["count"] = n
+    await asyncio.to_thread(save_user_settings, callback.from_user.id, settings_for(callback.from_user.id))
     await callback.message.edit_reply_markup(reply_markup=settings_keyboard(callback.from_user.id))
     await callback.answer(f"Буду искать до {n} клипов")
 
 
 @dp.callback_query(F.data == "settings_done")
 async def settings_done(callback: CallbackQuery):
-    await callback.message.edit_text("✅ Настройки сохранены для этого запуска бота. Отправь видео или ссылку.")
+    await callback.message.edit_text("✅ Настройки сохранены. Отправь видео или ссылку.")
     await callback.answer()
 
 
@@ -1240,7 +1271,7 @@ async def text_message(message: Message):
         await process_video(message, source, workdir, user_id)
     except Exception as e:
         log.exception("URL processing failed")
-        await message.answer("❌ Не удалось обработать ссылку.\n" + str(e)[-900:])
+        await message.answer("❌ Не удалось обработать ссылку.\n" + html.escape(str(e)[-900:]))
     finally:
         active_users.discard(user_id)
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1254,7 +1285,7 @@ async def on_startup(app):
     await bot.set_webhook(
         f"{WEBHOOK_URL}/telegram/webhook",
         secret_token=WEBHOOK_SECRET or None,
-        drop_pending_updates=True
+        drop_pending_updates=False
     )
     log.info("Telegram webhook configured")
 
