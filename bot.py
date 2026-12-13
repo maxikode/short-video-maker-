@@ -317,6 +317,17 @@ def download_url(url: str, output_dir: Path) -> Path:
         youtube_host = (urlparse(url).hostname or "").lower()
         is_youtube = youtube_host == "youtube.com" or youtube_host.endswith(".youtube.com") or youtube_host in ("youtu.be", "youtube-nocookie.com") or youtube_host.endswith(".youtube-nocookie.com")
         if is_youtube and (
+            "failed to extract any player response" in normalized_error
+            or "unable to extract player response" in normalized_error
+        ):
+            raise RuntimeError(
+                "yt-dlp не смог получить данные YouTube-плеера. В проекте обновлена "
+                "версия yt-dlp до актуального релиза. Если ошибка повторится после "
+                "перезапуска Render, вероятно, YouTube временно не отдаёт данные "
+                "этому серверу. Попробуй позже или отправь видеофайл напрямую в бот. "
+                "Нарезка и обработка видео здесь ни при чём."
+            ) from None
+        if is_youtube and (
             "sign in to confirm you're not a bot" in normalized_error
             or "sign in to confirm you’re not a bot" in normalized_error
             or "confirm you're not a bot" in normalized_error
