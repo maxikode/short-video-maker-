@@ -308,8 +308,26 @@ def download_url(url: str, output_dir: Path) -> Path:
         "max_filesize": MAX_DOWNLOAD_MB * 1024 * 1024,
         "restrictfilenames": True,
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        error_text = str(exc)
+        normalized_error = error_text.casefold()
+        youtube_host = (urlparse(url).hostname or "").lower()
+        is_youtube = youtube_host == "youtube.com" or youtube_host.endswith(".youtube.com") or youtube_host in ("youtu.be", "youtube-nocookie.com") or youtube_host.endswith(".youtube-nocookie.com")
+        if is_youtube and (
+            "sign in to confirm you're not a bot" in normalized_error
+            or "sign in to confirm you’re not a bot" in normalized_error
+            or "confirm you're not a bot" in normalized_error
+        ):
+            raise RuntimeError(
+                "YouTube отклонил запрос с сервера Render и потребовал проверку пользователя. "
+                "Бот не может пройти эту проверку за тебя. Попробуй отправить видеофайл "
+                "напрямую в Telegram (если он помещается в лимит) или используй запись Twitch VOD. "
+                "Это ограничение YouTube, а не ошибка монтажа."
+            ) from None
+        raise
     files = [p for p in output_dir.glob("source.*") if p.is_file() and p.suffix.lower() not in (".part", ".ytdl")]
     if not files:
         raise RuntimeError("Не удалось скачать видео по этой ссылке. Попробуй отправить сам файл.")
