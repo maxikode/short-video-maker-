@@ -160,7 +160,9 @@ async def receive_video(message: Message):
 
     files = state["files"]
     previous = files.get(key)
-    if previous:
+    # The replacement may have the same target path; never unlink the newly
+    # uploaded file after os.replace has atomically replaced it.
+    if previous and Path(previous) != target:
         Path(previous).unlink(missing_ok=True)
     files[key] = str(target)
     state.pop("awaiting", None)
