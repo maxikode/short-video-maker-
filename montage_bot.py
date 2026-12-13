@@ -162,10 +162,9 @@ def probe_duration(path: Path) -> float:
     return value
 
 
-def render(main: Path, background: Path, banner: Path, output: Path):
+def render(main: Path, background: Path, banner: Path, output: Path, progress_callback=None):
     duration = probe_duration(main)
     # The montage bot is intended for short clips, not full-length streams.
-    # A hard limit prevents an accidental multi-hour render on a free instance.
     if duration > 180:
         raise ValueError(
             f"Основное видео длится {duration / 60:.1f} мин. "
@@ -173,8 +172,6 @@ def render(main: Path, background: Path, banner: Path, output: Path):
             "Сначала обрежь видео до нужного фрагмента."
         )
 
-    # Only the background loops. The banner is read once: looping it caused
-    # FFmpeg to decode it for the entire main video even outside overlay times.
     graph = (
         "[0:v]scale=1080:960:force_original_aspect_ratio=increase,"
         "crop=1080:960,setsar=1[top];"
@@ -189,6 +186,7 @@ def render(main: Path, background: Path, banner: Path, output: Path):
     )
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-stats_period", "1", "-progress", "pipe:1",
         "-filter_complex_threads", "2",
         "-i", str(main), "-stream_loop", "-1", "-i", str(background),
         "-i", str(banner),
@@ -198,17 +196,55 @@ def render(main: Path, background: Path, banner: Path, output: Path):
         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
         str(output),
     ]
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError(
-            "Монтаж превысил лимит 15 минут и был остановлен. "
-            "Попробуй видео меньшего размера или меньшей длительности."
+
+    # FFmpeg reports its actual media timestamp, allowing a real percentage
+    # instead of a guessed timer. Keep stderr in a temporary file to avoid
+    # blocking the progress pipe if FFmpeg prints a long error.
+    import time
+    started = time.monotonic()
+    last_percent = -1
+    with tempfile.TemporaryFile(mode="w+t") as error_log:
+        process = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=error_log,
+            text=True, bufsize=1
         )
-    if p.returncode:
-        raise RuntimeError((p.stderr or "FFmpeg завершился с ошибкой")[-2500:])
+        try:
+            for line in process.stdout:
+                if time.monotonic() - started > 900:
+                    process.kill()
+                    process.wait()
+                    raise TimeoutError(
+                        "Монтаж превысил лимит 15 минут и был остановлен. "
+                        "Попробуй видео меньшего размера или меньшей длительности."
+                    )
+                if line.startswith("out_time_ms="):
+                    try:
+                        elapsed = int(line.split("=", 1)[1].strip()) / 1_000_000
+                        percent = max(0, min(99, int(elapsed / duration * 100)))
+                        if percent != last_percent:
+                            last_percent = percent
+                            if progress_callback:
+                                progress_callback(percent)
+                    except (ValueError, ZeroDivisionError):
+                        pass
+                elif line.strip() == "progress=end":
+                    if progress_callback:
+                        progress_callback(100)
+            return_code = process.wait(timeout=max(1, 900 - (time.monotonic() - started)))
+        except Exception:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            raise
+        if return_code:
+            error_log.seek(0)
+            error_text = error_log.read()
+            raise RuntimeError((error_text or "FFmpeg завершился с ошибкой")[-2500:])
+
     if not output.exists() or output.stat().st_size == 0:
         raise RuntimeError("FFmpeg не создал итоговый видеофайл.")
+    if progress_callback:
+        progress_callback(100)
     return duration
 
 
@@ -231,10 +267,28 @@ async def render_callback(callback: CallbackQuery):
     status = await callback.message.answer("⏳ Начинаю монтаж. Время зависит от длительности и размера файлов.")
     output = Path(tempfile.gettempdir()) / "montage_bot" / str(user_id) / "montage_output.mp4"
     try:
-        await asyncio.to_thread(
+        loop = asyncio.get_running_loop()
+        progress_updates = asyncio.Queue()
+
+        def report_progress(percent: int):
+            loop.call_soon_threadsafe(progress_updates.put_nowait, percent)
+
+        render_task = asyncio.create_task(asyncio.to_thread(
             render, Path(files["main"]), Path(files["background"]),
-            Path(files["banner"]), output
-        )
+            Path(files["banner"]), output, report_progress
+        ))
+        last_shown = -1
+        while not render_task.done():
+            try:
+                percent = await asyncio.wait_for(progress_updates.get(), timeout=1.5)
+                if percent != last_shown:
+                    filled = percent // 10
+                    bar = "█" * filled + "░" * (10 - filled)
+                    await status.edit_text(f"🎞 Монтирую видео…\\n[{bar}] {percent}%")
+                    last_shown = percent
+            except asyncio.TimeoutError:
+                continue
+        await render_task
         await status.edit_text("📤 Монтаж завершён. Отправляю видео…")
         try:
             await callback.message.answer_video(FSInputFile(output), supports_streaming=True)
