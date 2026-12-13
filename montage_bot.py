@@ -164,8 +164,17 @@ def probe_duration(path: Path) -> float:
 
 def render(main: Path, background: Path, banner: Path, output: Path):
     duration = probe_duration(main)
-    # Main footage and lower background are synchronized from their beginnings.
-    # Banner chromakey overlay appears at 00:30 and 01:30 for eight seconds.
+    # The montage bot is intended for short clips, not full-length streams.
+    # A hard limit prevents an accidental multi-hour render on a free instance.
+    if duration > 180:
+        raise ValueError(
+            f"Основное видео длится {duration / 60:.1f} мин. "
+            "Максимальная длительность для монтажа — 3 минуты. "
+            "Сначала обрежь видео до нужного фрагмента."
+        )
+
+    # Only the background loops. The banner is read once: looping it caused
+    # FFmpeg to decode it for the entire main video even outside overlay times.
     graph = (
         "[0:v]scale=1080:960:force_original_aspect_ratio=increase,"
         "crop=1080:960,setsar=1[top];"
@@ -175,19 +184,27 @@ def render(main: Path, background: Path, banner: Path, output: Path):
         "[2:v]chromakey=0x00FF00:0.22:0.08,"
         "scale=378:-2[badge];"
         "[base][badge]overlay=(W-w)/2:(H-h)/2:"
+        "eof_action=pass:shortest=0:"
         "enable='between(t,30,38)+between(t,90,98)'[v]"
     )
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-filter_complex_threads", "2",
         "-i", str(main), "-stream_loop", "-1", "-i", str(background),
-        "-stream_loop", "-1", "-i", str(banner),
+        "-i", str(banner),
         "-filter_complex", graph, "-map", "[v]", "-map", "0:a?",
-        "-t", f"{duration:.3f}", "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "23", "-pix_fmt", "yuv420p", "-r", "30",
+        "-t", f"{duration:.3f}", "-c:v", "libx264", "-preset", "ultrafast",
+        "-crf", "27", "-threads", "2", "-pix_fmt", "yuv420p", "-r", "30",
         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
         str(output),
     ]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(
+            "Монтаж превысил лимит 15 минут и был остановлен. "
+            "Попробуй видео меньшего размера или меньшей длительности."
+        )
     if p.returncode:
         raise RuntimeError((p.stderr or "FFmpeg завершился с ошибкой")[-2500:])
     if not output.exists() or output.stat().st_size == 0:
