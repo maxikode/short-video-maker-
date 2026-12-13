@@ -208,6 +208,9 @@ def render(main: Path, background: Path, banner: Path, output: Path, progress_ca
             "Сначала обрежь видео до нужного фрагмента."
         )
 
+    # Place the complete banner clip once: halfway through a 1-minute
+    # montage, or at 01:30 for longer (up to 3-minute) montages.
+    banner_start = 30 if duration <= 90 else 90
     graph = (
         "[0:v]scale=1080:960:force_original_aspect_ratio=increase,"
         "crop=1080:960,setsar=1[top];"
@@ -215,10 +218,9 @@ def render(main: Path, background: Path, banner: Path, output: Path, progress_ca
         "crop=1080:960,setsar=1[bottom];"
         "[top][bottom]vstack=inputs=2[base];"
         "[2:v]chromakey=0x00FF00:0.22:0.08,"
-        "scale=378:-2[badge];"
+        "scale=378:-2,setpts=PTS-STARTPTS+" + str(banner_start) + "/TB[badge];"
         "[base][badge]overlay=(W-w)/2:(H-h)/2:"
-        "eof_action=pass:shortest=0:"
-        "enable='between(t,30,38)+between(t,90,98)'[v]"
+        "eof_action=pass:shortest=0[v]"
     )
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
