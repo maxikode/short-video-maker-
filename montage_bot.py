@@ -23,7 +23,7 @@ log = logging.getLogger("montage")
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
-# Per-user temporary state. Files are removed after successful rendering or reset.
+# Per-user temporary state. Input files remain until reset or service restart.
 sessions: dict[int, dict] = {}
 # Limit CPU-heavy FFmpeg jobs on small Render instances.
 RENDER_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("MAX_CONCURRENT_RENDERS", "1"))))
@@ -74,8 +74,8 @@ async def choose_upload(callback: CallbackQuery):
         await callback.answer("Неизвестный тип файла", show_alert=True)
         return
     state = get_session(callback.from_user.id)
-    if state.get("rendering"):
-        await callback.answer("Нельзя менять файлы во время монтажа.", show_alert=True)
+    if state.get("rendering") or state.get("uploading"):
+        await callback.answer("Сначала дождись завершения текущей операции.", show_alert=True)
         return
     state["awaiting"] = key
     prompts = {
@@ -90,8 +90,8 @@ async def choose_upload(callback: CallbackQuery):
 @dp.callback_query(F.data == "reset")
 async def reset(callback: CallbackQuery):
     current = get_session(callback.from_user.id)
-    if current.get("rendering"):
-        await callback.answer("Нельзя сбрасывать файлы во время монтажа.", show_alert=True)
+    if current.get("rendering") or current.get("uploading"):
+        await callback.answer("Нельзя сбрасывать файлы во время загрузки или монтажа.", show_alert=True)
         return
     old = sessions.pop(callback.from_user.id, {})
     for path in old.get("files", {}).values():
@@ -119,8 +119,8 @@ async def receive_video(message: Message):
     user_id = message.from_user.id
     state = get_session(user_id)
     key = state.get("awaiting")
-    if state.get("rendering"):
-        await message.answer("⏳ Сейчас идёт монтаж. Дождись его завершения перед заменой файлов.")
+    if state.get("rendering") or state.get("uploading"):
+        await message.answer("⏳ Уже идёт загрузка или монтаж. Дождись завершения операции.")
         return
     if key not in UPLOAD_TYPES:
         await message.answer("Сначала выбери, какой файл добавить, с помощью кнопок меню.", reply_markup=menu(user_id))
@@ -140,8 +140,9 @@ async def receive_video(message: Message):
         await message.answer(f"Файл слишком большой. Лимит этого бота — {MAX_UPLOAD_MB} МБ.")
         return
 
-    work = Path(tempfile.gettempdir()) / "montage_bot" / str(user_id)
+    work = UPLOAD_ROOT / str(user_id)
     work.mkdir(parents=True, exist_ok=True)
+    state["uploading"] = True
     suffix = Path(getattr(media, "file_name", "") or "upload.mp4").suffix or ".mp4"
     target = work / f"{key}{suffix}"
     temporary = work / f".{key}.uploading"
@@ -160,10 +161,12 @@ async def receive_video(message: Message):
         os.replace(temporary, target)
     except Exception as exc:
         temporary.unlink(missing_ok=True)
+        state["uploading"] = False
         log.exception("Telegram download/validation failed for user %s", user_id)
         await message.answer("Не удалось сохранить видео. Проверь файл и попробуй ещё раз.\n" + str(exc)[:300])
         return
 
+    state["uploading"] = False
     files = state["files"]
     previous = files.get(key)
     # A previous upload can be the same target path, already atomically replaced.
@@ -310,8 +313,8 @@ async def render_callback(callback: CallbackQuery):
         await callback.answer("Не хватает файлов", show_alert=True)
         await callback.message.answer("Сначала добавь: " + ", ".join(missing), reply_markup=menu(user_id))
         return
-    if state.get("rendering"):
-        await callback.answer("Видео уже обрабатывается", show_alert=True)
+    if state.get("rendering") or state.get("uploading"):
+        await callback.answer("Сначала дождись завершения загрузки или текущего монтажа.", show_alert=True)
         return
 
     state["rendering"] = True
