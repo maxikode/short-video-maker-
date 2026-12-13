@@ -1,4 +1,4 @@
-name: Validate Python
+name: Validate Short Video Maker
 
 on:
   push:
@@ -7,12 +7,21 @@ on:
     branches: [main]
 
 jobs:
-  syntax:
+  tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Check Python syntax
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+      - name: Compile bot
         run: python -m py_compile bot.py
+      - name: Run unit tests
+        env:
+          BOT_TOKEN: "123456:test-token"
+          GROQ_API_KEY: "test-key"
+        run: python -m pytest -q tests/test_bot.py
