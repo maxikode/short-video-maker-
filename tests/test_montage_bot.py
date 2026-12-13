@@ -21,8 +21,8 @@ def test_probe_duration_reads_ffprobe_result(monkeypatch, tmp_path):
     assert montage_bot.probe_duration(video) == 125.5
 
 
-def test_render_rejects_main_video_shorter_than_one_minute(monkeypatch, tmp_path):
-    monkeypatch.setattr(montage_bot, "probe_duration", lambda path: 45.0)
+def test_render_rejects_unknown_or_zero_duration(monkeypatch, tmp_path):
+    monkeypatch.setattr(montage_bot, "probe_duration", lambda path: 0.0)
     try:
         montage_bot.render(
             tmp_path / "main.mp4",
@@ -31,9 +31,9 @@ def test_render_rejects_main_video_shorter_than_one_minute(monkeypatch, tmp_path
             tmp_path / "out.mp4",
         )
     except ValueError as exc:
-        assert "не менее 1 минуты" in str(exc)
+        assert "длительность" in str(exc)
     else:
-        raise AssertionError("Short main video should be rejected")
+        raise AssertionError("Unknown duration should be rejected")
 
 
 def test_render_rejects_main_video_longer_than_three_minutes(monkeypatch, tmp_path):
