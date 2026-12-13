@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -14,7 +14,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.exceptions import TelegramBadRequest
 
 TOKEN = os.getenv("BOT_TOKEN")
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
+MAX_UPLOAD_MB = max(1, min(20, int(os.getenv("MAX_UPLOAD_MB", "20"))))
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
@@ -70,7 +70,11 @@ async def choose_upload(callback: CallbackQuery):
     if key not in UPLOAD_TYPES:
         await callback.answer("Неизвестный тип файла", show_alert=True)
         return
-    get_session(callback.from_user.id)["awaiting"] = key
+    state = get_session(callback.from_user.id)
+    if state.get("rendering"):
+        await callback.answer("Нельзя менять файлы во время монтажа.", show_alert=True)
+        return
+    state["awaiting"] = key
     prompts = {
         "banner": "Отправь видео баннера. Желательно, чтобы фон был ровного зелёного цвета.",
         "background": "Отправь видео, которое будет занимать нижнюю половину итогового ролика.",
@@ -82,6 +86,10 @@ async def choose_upload(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "reset")
 async def reset(callback: CallbackQuery):
+    current = get_session(callback.from_user.id)
+    if current.get("rendering"):
+        await callback.answer("Нельзя сбрасывать файлы во время монтажа.", show_alert=True)
+        return
     old = sessions.pop(callback.from_user.id, {})
     for path in old.get("files", {}).values():
         try:
@@ -115,6 +123,12 @@ async def receive_video(message: Message):
     if not media:
         await message.answer("Нужен видеофайл MP4, MOV или другой поддерживаемый Telegram формат.")
         return
+    if message.document:
+        filename = (message.document.file_name or "").lower()
+        mime = (message.document.mime_type or "").lower()
+        if not (filename.endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v")) or mime.startswith("video/")):
+            await message.answer("Документ не похож на видео. Пришли MP4, MOV, MKV или WEBM.")
+            return
     size = getattr(media, "file_size", 0) or 0
     if size > MAX_UPLOAD_MB * 1024 * 1024:
         await message.answer(f"Файл слишком большой. Лимит этого бота — {MAX_UPLOAD_MB} МБ.")
@@ -124,12 +138,24 @@ async def receive_video(message: Message):
     work.mkdir(parents=True, exist_ok=True)
     suffix = Path(getattr(media, "file_name", "") or "upload.mp4").suffix or ".mp4"
     target = work / f"{key}{suffix}"
+    temporary = work / f".{key}.uploading"
     try:
         tg_file = await bot.get_file(media.file_id)
-        await bot.download_file(tg_file.file_path, destination=target)
-    except Exception:
-        log.exception("Telegram download failed for user %s", user_id)
-        await message.answer("Не удалось скачать файл из Telegram. Попробуй отправить его ещё раз.")
+        await bot.download_file(tg_file.file_path, destination=temporary)
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError("Telegram вернул пустой файл.")
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(temporary)],
+            capture_output=True, text=True, timeout=30
+        )
+        if probe.returncode != 0 or not probe.stdout.strip():
+            raise ValueError("Файл не содержит читаемого видеопотока.")
+        os.replace(temporary, target)
+    except Exception as exc:
+        temporary.unlink(missing_ok=True)
+        log.exception("Telegram download/validation failed for user %s", user_id)
+        await message.answer("Не удалось сохранить видео. Проверь файл и попробуй ещё раз.\n" + str(exc)[:300])
         return
 
     files = state["files"]
@@ -165,6 +191,8 @@ def probe_duration(path: Path) -> float:
 def render(main: Path, background: Path, banner: Path, output: Path, progress_callback=None):
     duration = probe_duration(main)
     # The montage bot is intended for short clips, not full-length streams.
+    if duration < 60:
+        raise ValueError("Основное видео должно длиться не менее 1 минуты.")
     if duration > 180:
         raise ValueError(
             f"Основное видео длится {duration / 60:.1f} мин. "
@@ -227,9 +255,6 @@ def render(main: Path, background: Path, banner: Path, output: Path, progress_ca
                                 progress_callback(percent)
                     except (ValueError, ZeroDivisionError):
                         pass
-                elif line.strip() == "progress=end":
-                    if progress_callback:
-                        progress_callback(100)
             return_code = process.wait(timeout=max(1, 900 - (time.monotonic() - started)))
         except Exception:
             if process.poll() is None:
@@ -318,7 +343,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_health_server():
     port = int(os.getenv("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
