@@ -573,11 +573,11 @@ def transcribe_audio(video: Path, out_dir: Path):
     segments = []
     for start in range(0, int(duration) + 1, chunk_seconds):
         chunk = out_dir / f"audio_{start}.mp3"
-        run_ffmpeg(["-ss", str(start), "-i", str(audio), "-t", str(chunk_seconds),
-                    "-c", "copy", str(chunk)], timeout=120)
-        if not chunk.exists() or chunk.stat().st_size == 0:
-            continue
         try:
+            run_ffmpeg(["-ss", str(start), "-i", str(audio), "-t", str(chunk_seconds),
+                        "-c", "copy", str(chunk)], timeout=120)
+            if not chunk.exists() or chunk.stat().st_size == 0:
+                continue
             with chunk.open("rb") as f:
                 tr = groq.audio.transcriptions.create(
                     file=(chunk.name, f.read()),
@@ -1237,6 +1237,10 @@ async def document_message(message: Message):
     except Exception as e:
         shutil.rmtree(workdir, ignore_errors=True)
         await message.answer("Не удалось скачать файл из Telegram: " + str(e)[:400])
+        return
+    if path.stat().st_size > 20 * 1024 * 1024:
+        shutil.rmtree(workdir, ignore_errors=True)
+        await message.answer("Файл после загрузки оказался больше лимита Telegram Bot API (20 МБ). Пришли публичную ссылку.")
         return
     await accept_source(message, user_id, path)
 
